@@ -129,6 +129,15 @@ check(call_followup.route == "call", "'call this' routes to the real-call builde
 check(call_followup.focus == one_off, "the call follow-up preserves the selected endpoint")
 named_call = UI.answer_question(spec, "call GET /users/me")
 check(named_call.route == "call", "'call METHOD /path' routes directly to the call builder")
+named_run = UI.answer_question(spec, "run this: POST /one_off_event_types")
+check(
+    named_run.route == "call" and named_run.focus == one_off,
+    "'run this: METHOD /path' routes directly to the populated call builder",
+)
+check(
+    "documented inputs prepopulated" in named_run.text,
+    "the call handoff tells the user that the form is already populated",
+)
 
 candidate_warning = UI.verify_candidate_mentions(
     "You could then use POST /invitees.",

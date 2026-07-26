@@ -92,7 +92,9 @@ an event log plus local detailed traces. The call builder exposes every template
 reads credentials from an always-available sidebar manager labelled from the selected OpenAPI
 scheme (PAT, OAuth access token, API key, or Basic credential), and disables sending when
 authentication is missing or cannot be placed safely. Chat checks that same store when a call is
-requested. Calls selected from Chat return their results to Chat automatically. For a failed HTTP
+requested. An explicit Chat command such as `run this: POST /one_off_event_types` adds an expandable
+request directly to Chat with that endpoint's documented inputs prepopulated. Calls selected from
+Chat return their results beneath the request automatically. For a failed HTTP
 response, the local agent reviews the masked request, the actual response, and that endpoint's
 schema, then drafts a corrected next request without sending it. Calls prepared independently in
 API Call stay there; a failed manual call has an explicit **Ask agent to diagnose this response**

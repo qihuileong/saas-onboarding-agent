@@ -30,9 +30,12 @@ and can make **real, grounded API calls** on the user's behalf. Runs fully local
   they follow endpoint changes without being shared across browser sessions or written to disk.
   The sidebar credential manager is the single edit/replace/clear surface; Chat and API Call only
   check that shared store and direct the user there when the required scheme is missing.
-  Calls selected from Chat append their results to Chat. Failed responses in that linked flow are
-  reviewed against the selected endpoint's schema and masked request, and the local model drafts a
-  corrected next request; the user must still prepare, inspect, and explicitly send it. Calls
+  Explicit call commands in Chat add a namespaced, expandable request composer beneath the relevant
+  assistant message and prepopulate its documented inputs. Chat never switches tabs for these
+  calls. Calls selected from Chat append their results beneath the composer. Failed responses in
+  that linked flow are reviewed against the selected endpoint's schema and masked request, and the
+  local model drafts a corrected next request; the user must still prepare, inspect, and explicitly
+  send it. Calls
   prepared directly in API Call remain standalone unless the user explicitly selects **Ask agent
   to diagnose this response** after a failure.
   The Debug & Traces tab separates transcript, detailed traces, and event log, with per-trace and

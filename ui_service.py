@@ -16,7 +16,7 @@ from urllib.parse import quote, urlencode, urlparse
 
 import agent as A
 
-API_VERSION = 11
+API_VERSION = 13
 
 Progress = Callable[[int, str], None]
 Trace = Callable[[str, dict[str, Any]], None]
@@ -25,7 +25,7 @@ TEST_INTENT = (
     "test ", "test the", "call it", "make a call", "make a request", "make the call",
     "hit the", "hit it", "try it", "run it", "actually call", "live call",
     "send a request", "fire the", "call this", "call that", "execute this", "execute it",
-    "send this", "use this endpoint",
+    "send this", "run this", "run that", "use this endpoint",
 )
 EXAMPLE_INTENT = (
     "example", "sample", "payload", "request body", "response body",
@@ -304,7 +304,7 @@ def answer_question(
         )
 
     explicit_named_call = named is not None and bool(
-        re.search(r"\b(?:call|execute|send)\b", lower)
+        re.search(r"\b(?:call|execute|send|run|hit|test|try)\b", lower)
     )
     if any(phrase in lower for phrase in TEST_INTENT) or explicit_named_call:
         target = named or last_endpoint
@@ -312,9 +312,12 @@ def answer_question(
             answer = ("Name an endpoint first, for example `GET /users/me`, then open the "
                       "**API Call** tab to prepare and confirm the real request.")
         else:
-            answer = (f"I selected `{target.method} {target.path}`. Open the **API Call** tab to "
-                      "fill its documented inputs, inspect the credential-safe preview, and explicitly "
-                      "confirm before anything is sent.")
+            answer = (
+                f"I added an inline API request for `{target.method} {target.path}` with its "
+                "documented inputs prepopulated. Expand it below, replace any placeholder values, "
+                "prepare the request, inspect the credential-safe preview, and explicitly confirm "
+                "before anything is sent."
+            )
         _report(progress, 100, "Real-call request routed to the API Call tab")
         _trace(trace, "route", route="call", endpoint=_endpoint_name(target))
         return ChatReply(answer, target or last_endpoint, list_cursor, "call")
@@ -727,7 +730,7 @@ def api_result_chat_message(prepared: PreparedCall, result: str) -> str:
     if status is not None and 200 <= status < 300:
         return (
             f"The call to `{endpoint_name}` completed with **HTTP {status}**. "
-            "The full Pretty and Raw response is available in **API Call**."
+            "The full Pretty and Raw response is available with the request."
         )
 
     lines = [

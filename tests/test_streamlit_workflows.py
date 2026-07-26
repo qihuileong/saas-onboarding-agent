@@ -42,6 +42,18 @@ def button(at: AppTest, label: str) -> Any:
     return widget_with_label(at.button, label)
 
 
+def widget_in_namespace(
+    elements: Iterable[Any],
+    label: str,
+    namespace: str,
+) -> Any:
+    return next(
+        element
+        for element in elements
+        if element.label == label and namespace in str(element.key)
+    )
+
+
 def text_input(at: AppTest, label: str) -> Any:
     return widget_with_label(at.text_input, label)
 
@@ -53,6 +65,13 @@ def selectbox(at: AppTest, label: str) -> Any:
 def assert_no_exceptions(at: AppTest, label: str) -> None:
     values = [exception.value for exception in at.exception]
     check(not values, label + (f": {values}" if values else ""))
+
+
+def state_value(at: AppTest, key: str, default: Any = None) -> Any:
+    try:
+        return at.session_state[key]
+    except KeyError:
+        return default
 
 
 def fresh_onboarded_app(spec_path: Path = SPEC) -> AppTest:
@@ -120,6 +139,14 @@ check(
 check(
     any("Never paste" in warning.value for warning in onboarded.warning),
     "Chat visibly warns against pasting credentials",
+)
+check(
+    any(
+        "run this: POST /one_off_event_types" in info.value
+        and "call GET /users/me" in info.value
+        for info in onboarded.info
+    ),
+    "Chat shows exact phrases that trigger a populated inline request",
 )
 original_source = onboarded.session_state["source"]
 text_input(onboarded, "Docs URL or local spec path").input(
@@ -350,26 +377,134 @@ check(
 
 
 print("\n=== 4. Chat-linked failed call ===")
+prefilled = fresh_onboarded_app()
+prefilled.chat_input[0].set_value("run this: POST /one_off_event_types")
+prefilled.run()
+assert_no_exceptions(
+    prefilled,
+    "an explicit run command creates an inline call without an exception",
+)
+check(
+    prefilled.session_state["workspace_tab"] == "Chat"
+    and any(
+        expander.label == "API request · POST /one_off_event_types"
+        for expander in prefilled.expander
+    ),
+    "Chat stays active and shows an expandable request for the named endpoint",
+)
+prefilled_message = prefilled.session_state["messages"][-1]
+prefilled_namespace = f"chat_call::{prefilled_message['call_id']}"
+prefilled_body = json.loads(
+    prefilled.session_state[
+        f"{prefilled_namespace}::body_v2::POST::/one_off_event_types"
+    ]
+)
+check(
+    all(
+        field in prefilled_body
+        for field in ("name", "host", "duration", "date_setting")
+    ),
+    "the selected call form is prepopulated from the endpoint request schema",
+)
+check(
+    prefilled.session_state["call_origin"] == "manual"
+    and prefilled.session_state["pending_call"] is None
+    and any(
+        "documented inputs prepopulated" in message["content"]
+        for message in prefilled.session_state["messages"]
+        if message["role"] == "assistant"
+    ),
+    "the inline draft is explained while standalone API Call state stays isolated",
+)
+
+inline_success = fresh_onboarded_app()
+inline_success.chat_input[0].set_value("call GET /users/me")
+inline_success.run()
+inline_success_message = inline_success.session_state["messages"][-1]
+inline_success_namespace = (
+    f"chat_call::{inline_success_message['call_id']}"
+)
+save_pat(inline_success, "inline-success-secret")
+prepare(inline_success)
+confirm(inline_success)
+inline_success_analysis_calls: list[str] = []
+
+
+def fake_inline_success(
+    prepared: UI.PreparedCall,
+    credential: str = "",
+) -> str:
+    check(
+        credential == "inline-success-secret",
+        "an inline call injects its credential only at the HTTP boundary",
+    )
+    return 'Status: 200\nBody: {"resource":{"name":"Inline User"}}'
+
+
+def unexpected_inline_analysis(*args: Any, **kwargs: Any) -> str:
+    inline_success_analysis_calls.append("unexpected")
+    return "Successful inline calls must not invoke error analysis."
+
+
+UI.execute_call = fake_inline_success
+UI.analyze_api_result = unexpected_inline_analysis
+messages_before_inline_success = len(inline_success.session_state["messages"])
+try:
+    send(inline_success)
+finally:
+    UI.execute_call = original_execute_call
+    UI.analyze_api_result = original_analyze_api_result
+assert_no_exceptions(
+    inline_success,
+    "a successful inline request returns cleanly to the conversation",
+)
+check(
+    inline_success.session_state["workspace_tab"] == "Chat"
+    and len(inline_success.session_state["messages"])
+    == messages_before_inline_success + 1
+    and "HTTP 200" in inline_success.session_state["messages"][-1]["content"],
+    "an inline success stays in Chat and appends its result beneath the request",
+)
+check(
+    inline_success.session_state[
+        f"{inline_success_namespace}::last_call_result"
+    ].startswith("Status: 200")
+    and inline_success.session_state["last_call_result"] is None
+    and not inline_success_analysis_calls,
+    "inline success state and analysis remain isolated from standalone API Call",
+)
+
 linked = fresh_onboarded_app()
 linked.chat_input[0].set_value("call GET /users/me")
 linked.run()
 assert_no_exceptions(linked, "Chat can select a real endpoint without an exception")
+linked_message = linked.session_state["messages"][-1]
+linked_namespace = f"chat_call::{linked_message['call_id']}"
 check(
-    linked.session_state["call_endpoint"] == "GET /users/me"
-    and linked.session_state["call_origin"] == "chat",
-    "the call builder records that Chat selected the endpoint",
+    linked.session_state["workspace_tab"] == "Chat"
+    and linked_message["call_endpoint"] == "GET /users/me",
+    "the inline composer records the endpoint while Chat remains active",
 )
 check(
-    any("Linked to Chat" in info.value for info in linked.info),
-    "the call builder makes its Chat linkage visible before sending",
+    any("Linked to Chat" in caption.value for caption in linked.caption),
+    "the inline composer makes its Chat linkage visible before sending",
 )
-save_pat(linked, "linked-browser-secret")
 prepare(linked)
 check(
-    linked.session_state["pending_call_origin"] == "chat",
-    "the prepared request retains its Chat origin across reruns",
+    linked.session_state[f"{linked_namespace}::pending_call_origin"] == "chat"
+    and linked.session_state["pending_call"] is None,
+    "the prepared inline request retains its Chat origin without touching standalone state",
 )
+check(
+    button(linked, "Send real request").disabled,
+    "an authenticated inline request cannot send while its credential is missing",
+)
+save_pat(linked, "linked-browser-secret")
 confirm(linked)
+check(
+    not button(linked, "Send real request").disabled,
+    "adding the session credential enables the confirmed inline request",
+)
 linked_analysis_calls: list[str] = []
 
 
@@ -401,6 +536,10 @@ finally:
     UI.execute_call = original_execute_call
     UI.analyze_api_result = original_analyze_api_result
 assert_no_exceptions(linked, "a Chat-linked failure survives the automatic rerun")
+check(
+    linked.session_state["workspace_tab"] == "Chat",
+    "a failed inline request and its diagnosis remain visible in Chat",
+)
 check(len(linked_analysis_calls) == 1, "a linked HTTP failure is reviewed automatically")
 check(
     len(linked.session_state["messages"]) == messages_before_linked_send + 1
@@ -428,7 +567,114 @@ check(
 )
 
 
-print("\n=== 5. Chat failure recovery ===")
+print("\n=== 5. inline state and authentication edges ===")
+repeated = fresh_onboarded_app()
+repeated.chat_input[0].set_value("call GET /users/me")
+repeated.run()
+repeated.chat_input[0].set_value("call GET /users/me")
+repeated.run()
+repeated_calls = [
+    message
+    for message in repeated.session_state["messages"]
+    if message.get("kind") == "call_request"
+]
+repeated_namespaces = [
+    f"chat_call::{message['call_id']}"
+    for message in repeated_calls
+]
+check(
+    len(repeated_calls) == 2
+    and repeated_calls[0]["call_id"] != repeated_calls[1]["call_id"]
+    and sum(
+        expander.label.startswith("API request")
+        and "GET /users/me" in expander.label
+        for expander in repeated.expander
+    )
+    == 2,
+    "repeated commands create distinct expandable call cards",
+)
+widget_in_namespace(
+    repeated.button,
+    "Prepare request",
+    repeated_namespaces[0],
+).click()
+repeated.run()
+check(
+    state_value(
+        repeated,
+        f"{repeated_namespaces[0]}::pending_call"
+    )
+    is not None
+    and state_value(
+        repeated,
+        f"{repeated_namespaces[1]}::pending_call"
+    )
+    is None
+    and repeated.session_state["pending_call"] is None,
+    "preparing one repeated card cannot mutate another card or standalone API Call",
+)
+check(
+    repeated.session_state["workspace_tab"] == "Chat",
+    "multiple inline cards leave the active workspace on Chat",
+)
+
+inline_auth = fresh_onboarded_app(AUTH_VARIANTS_SPEC)
+inline_auth.chat_input[0].set_value("call GET /public")
+inline_auth.run()
+public_message = inline_auth.session_state["messages"][-1]
+public_namespace = f"chat_call::{public_message['call_id']}"
+widget_in_namespace(
+    inline_auth.button,
+    "Prepare request",
+    public_namespace,
+).click()
+inline_auth.run()
+public_pending = inline_auth.session_state[
+    f"{public_namespace}::pending_call"
+]
+check(
+    not public_pending.needs_credential
+    and inline_auth.session_state["pending_call"] is None,
+    "an inline public endpoint prepares without a credential or standalone state",
+)
+widget_in_namespace(
+    inline_auth.checkbox,
+    "I understand this sends a real request to the API.",
+    public_namespace,
+).check()
+inline_auth.run()
+check(
+    not widget_in_namespace(
+        inline_auth.button,
+        "Send real request",
+        public_namespace,
+    ).disabled,
+    "confirmation alone enables an inline public request",
+)
+
+inline_auth.chat_input[0].set_value("call GET /unsupported")
+inline_auth.run()
+unsupported_message = inline_auth.session_state["messages"][-1]
+unsupported_namespace = f"chat_call::{unsupported_message['call_id']}"
+check(
+    widget_in_namespace(
+        inline_auth.button,
+        "Prepare request",
+        unsupported_namespace,
+    ).disabled
+    and any(
+        "Not available in this call builder" in warning.value
+        for warning in inline_auth.warning
+    ),
+    "unsupported inline authentication is explained and cannot be prepared",
+)
+check(
+    inline_auth.session_state["workspace_tab"] == "Chat",
+    "inline public and unsupported-auth journeys never switch tabs",
+)
+
+
+print("\n=== 6. Chat failure recovery ===")
 chat_recovery = fresh_onboarded_app()
 original_answer_question = UI.answer_question
 
@@ -463,7 +709,7 @@ check(
 )
 
 
-print("\n=== 6. public and unsupported-auth browser states ===")
+print("\n=== 7. public and unsupported-auth browser states ===")
 auth_variants = fresh_onboarded_app(AUTH_VARIANTS_SPEC)
 assert_no_exceptions(auth_variants, "the auth-variants fixture onboards in the browser")
 check(
