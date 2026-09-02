@@ -15,6 +15,7 @@ from typing import Any, Callable
 from urllib.parse import quote, urlencode, urlparse
 
 import agent as A
+import provider
 
 API_VERSION = 13
 
@@ -389,9 +390,11 @@ def answer_question(
         )
 
     retrieval_started = time.perf_counter()
-    # Four candidates keep the weak local model focused and still retain both halves of compound
-    # requests (event type + invitees). Larger sets made it ignore decisive operation notes.
-    matches = A.search_endpoints(text, k=4) or A._find_endpoints(spec, text, limit=4)
+    # Candidate count follows the backend. Four keeps the weak LOCAL model focused while retaining
+    # both halves of compound requests (event type + invitees) — larger sets made it ignore decisive
+    # operation notes. That finding is about the 7B, not about retrieval, so DeepSeek takes more.
+    k = provider.context_profile()["search_k"]
+    matches = A.search_endpoints(text, k=k) or A._find_endpoints(spec, text, limit=k)
     _trace(
         trace,
         "retrieval",
@@ -538,6 +541,10 @@ def prepare_call(
     All variable values come from UI fields. The credential remains ``{{TOKEN}}`` in the prepared
     request and is substituted only inside ``agent._do_http_call`` at execution time.
     """
+    # A per-operation server override wins over the spec's base URL: Box serves uploads from
+    # upload.box.com and OAuth from account.box.com while its top-level server is api.box.com/2.0.
+    # `endpoint_base_url` raises when the override is templated and has no resolvable default.
+    base_url = A.endpoint_base_url(endpoint.method, endpoint.path, base_url)
     if not base_url:
         raise ValueError("This spec has no base URL, so an absolute request URL cannot be built.")
 
@@ -929,4 +936,10 @@ def redact_log_text(value: str) -> str:
         r"\1\2<redacted>",
         text,
     )
+    # A bare provider key with no labelling in front of it. The patterns above only fire on
+    # `Bearer x` or `key=x`, but a provider's own error text is free prose and can carry the
+    # credential inline. DeepSeek masks its own ("api key: ****0000"); nothing guarantees the next
+    # library will. Anchored on the vendor prefix so ordinary words can't match.
+    text = re.sub(r"\b((?:sk|pk|rk)[_-](?:test|live|org)?[_-]?)[A-Za-z0-9]{12,}",
+                  r"\1<redacted>", text)
     return text

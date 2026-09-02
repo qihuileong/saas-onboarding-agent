@@ -17,6 +17,7 @@ import uuid
 import streamlit as st
 
 import agent as A
+import provider
 import ui_service as UI
 
 # Streamlit reruns this file but can retain already-imported local modules. Reload an older service
@@ -49,6 +50,7 @@ def _init_state() -> None:
     defaults: dict[str, Any] = {
         "spec": None,
         "agent_runtime": None,
+        "provider_checked": False,
         "runtime_notice": "",
         "source": "",
         "messages": [],
@@ -1528,6 +1530,27 @@ def _render_logs() -> None:
 
 
 _init_state()
+
+# Confirm the LLM backend ONCE per browser session (a rerun happens on every interaction, and
+# probing each time would bill an API call per click). A fallback to the local 7B model is logged
+# as WARNING and shown in the sidebar for the rest of the session: unannounced, it would keep
+# answering in the same authoritative voice at a fraction of the capability.
+if not st.session_state.provider_checked:
+    st.session_state.provider_checked = True
+    try:
+        provider_status = A.verify_provider()
+        _log(
+            "WARNING" if provider_status["fell_back"] else "INFO",
+            "provider",
+            provider.status_line(),
+            requested=provider_status["requested"],
+            active=provider_status["active"],
+            model=provider_status["model"],
+            reason=provider_status["reason"] or "-",
+        )
+    except Exception as exc:  # never let a backend check replace the app with a traceback
+        _log("ERROR", "provider", f"Provider check failed: {type(exc).__name__}: {exc}")
+
 if st.session_state.spec is not None:
     if st.session_state.agent_runtime is not None:
         _restore_agent(st.session_state.agent_runtime)
@@ -1547,6 +1570,10 @@ if st.session_state.spec is not None:
 
 with st.sidebar:
     st.title("🔌 API Onboarding")
+    if provider.PROVIDER_STATUS["fell_back"]:
+        st.warning("**Model fallback in effect**\n\n" + provider.PROVIDER_STATUS["reason"])
+    else:
+        st.caption(provider.status_line())
     source_input = st.text_input(
         "Docs URL or local spec path",
         value=st.session_state.source,

@@ -1,5 +1,5 @@
 from langchain_core.tools import tool
-from langchain_ollama import ChatOllama, OllamaEmbeddings
+import provider
 import math
 from langgraph.prebuilt import create_react_agent   
 from scraper import fetch_text
@@ -180,16 +180,23 @@ SYSTEM = """You are an API onboarding assistant.
   - "Test", "call", or "hit" an endpoint means use make_api_call (a real HTTP request).
   Use fetch_url ONLY for reading documentation pages, never to test an API endpoint."""
 
-llm = ChatOllama(model="qwen2.5:7b", temperature=0, num_ctx=8192)
+# Backend is chosen by `provider`: DeepSeek when configured, local Ollama otherwise.
+# `num_ctx` is Ollama-only and ignored by DeepSeek (1M context).
+llm = provider.chat_model(temperature=0, num_ctx=8192)
 extractor = llm.with_structured_output(ApiSpec)
 
 # --- RAG index for endpoint discovery ------------------------------------------------------------
-# A full 184-endpoint spec can't fit the model's context, so discovery questions ("which endpoint
-# lets me create a meeting") are answered by RETRIEVAL: embed every endpoint once at onboard time,
-# then embed the query and hand only the top-k nearest endpoints to the LLM. The model never sees
-# the whole list — Python does the search, the model just phrases the grounded answer. 184 vectors
-# is tiny, so a plain in-memory cosine scan beats it; no vector DB needed.
-embedder = OllamaEmbeddings(model="nomic-embed-text")
+# Discovery questions ("which endpoint lets me create a meeting") are answered by RETRIEVAL: embed
+# every endpoint once at onboard time, then embed the query and hand only the top-k nearest to the
+# LLM. The model never sees the whole list — Python does the search, the model just phrases the
+# grounded answer. In-memory cosine, no vector DB.
+#
+# This began as a workaround for 8192 tokens of context, and DeepSeek's 1M would now fit the whole
+# 61-endpoint Calendly spec (~28k tokens at full detail) in a single prompt. It stays anyway, because
+# retrieval is what makes prompt cost a function of k rather than of SPEC SIZE: a 1000-endpoint API
+# costs the same per turn as a 60-endpoint one. Sending everything would scale input tokens — and
+# needle-in-a-haystack risk — linearly with the API. Retrieval is the part that scales.
+embedder = provider.embeddings()   # always local: DeepSeek has no embedding endpoint
 ENDPOINT_INDEX: list[Endpoint] = []          # endpoints in the current spec, parallel to ENDPOINT_VECS
 ENDPOINT_VECS: list[list[float]] = []        # their embedding vectors
 _INDEXED_FOR: ApiSpec | None = None          # which spec the current index was built for (lazy build)
@@ -292,7 +299,34 @@ agent = create_react_agent(
     prompt=SYSTEM,
 )
 
-def _chunks(text, size=7000, overlap=1500):
+
+def _bind_llm() -> None:
+    """Rebuild every LLM-derived global. `provider.probe()` can downgrade DeepSeek -> Ollama
+    AFTER these were built, and a stale `agent`/`extractor` would keep calling the dead backend."""
+    global llm, extractor, agent
+    _apply_context_profile()   # an 8k fallback must not inherit DeepSeek-sized budgets
+    llm = provider.chat_model(temperature=0, num_ctx=8192)
+    extractor = llm.with_structured_output(ApiSpec)
+    agent = create_react_agent(
+        llm, tools=[fetch_url, make_api_call, authorize],
+        checkpointer=checkpointer, prompt=SYSTEM,
+    )
+
+
+def verify_provider() -> dict:
+    """Confirm the backend actually answers, rebinding if it fell back. Entry points call
+    this; network-free tests must not. Returns provider.PROVIDER_STATUS."""
+    was = provider.PROVIDER_STATUS["active"]
+    status = provider.probe()
+    if status["active"] != was:
+        _bind_llm()
+    return status
+
+def _chunks(text, size=None, overlap=None):
+    # Sized to the active backend: bigger chunks on DeepSeek mean fewer extraction calls and fewer
+    # endpoints split across a boundary. Read at call time so a downgrade tightens them.
+    size = _PROFILE["chunk"] if size is None else size
+    overlap = _PROFILE["chunk_overlap"] if overlap is None else overlap
     i = 0
     while i < len(text):
         yield text[i:i + size]
@@ -702,11 +736,19 @@ def _doc_scopes(text: str) -> list[str]:
     is what keeps a loose match on the generic word "scope" from polluting a spec that declares
     its scopes properly."""
     out: list[str] = []
-    for m in re.finditer(r"(?:required\s+)?scopes?\s*:?\*{0,2}\s*((?:\s*`[^`]+`[,/&+]?\s*)+)",
+    # The COLON is mandatory. Without it, prose that merely uses the word inside a code span
+    # ("retrieves a template by its `scope` and `templateKey` values") matches: the regex sees
+    # "scope", then the CLOSING backtick of `scope` pairs with the OPENING backtick of
+    # `templateKey`, capturing " and " as a scope. Box produced exactly that -> scopes: ['and'].
+    # Both real forms carry the colon: Calendly "Required scopes: `x`", Zoom "**Scope:** `x`".
+    for m in re.finditer(r"(?:required\s+)?scopes?\**\s*:\s*\**\s*((?:\s*`[^`]+`[,/&+]?\s*)+)",
                          text or "", re.I):
         for s in re.findall(r"`([^`]+)`", m.group(1)):
             s = s.strip()
-            if s and s not in out:
+            # A scope is a TOKEN (`availability:read`, `root_readwrite`, `meeting:write:admin`),
+            # never a phrase. Whitespace means we captured prose, not an identifier — Box's
+            # "manage enterprise properties" reached here that way.
+            if s and " " not in s and s not in out:
                 out.append(s)
     return out
 
@@ -734,6 +776,49 @@ def _op_security(op: dict, root_security=None) -> tuple[list[str], list[str]]:
     if not scopes:   # fall back to prose only when the structured field gave us nothing
         scopes = _doc_scopes(op.get("description") or "")
     return scopes, schemes
+
+
+def _server_url(servers, spec_source: str = "") -> tuple[str, str]:
+    """Resolve an OpenAPI `servers[]` entry to an absolute URL.
+
+    Returns (url, unresolved_template). A spec may override the server PER OPERATION, and ignoring
+    that builds a confident, wrong URL: Box serves uploads from `upload.box.com/api/2.0` and OAuth
+    from `account.box.com/api/oauth2` while its top-level server is `api.box.com/2.0`, so
+    `POST /files/content` sent to the top-level host 404s for a reason nothing in the request shows.
+
+    Server URLs may be templated (`https://{box-upload-server}/api/2.0`). OpenAPI requires a
+    `default` for every server variable, so the template is normally resolvable statically. When one
+    is NOT resolvable we return it as `unresolved_template` rather than guessing a host - the caller
+    refuses the call, because a plausible wrong host is worse than a stopped one."""
+    if not servers or not isinstance(servers, list):
+        return "", ""
+    entry = servers[0] if isinstance(servers[0], dict) else {}
+    url = (entry.get("url") or "").strip()
+    if not url:
+        return "", ""
+    variables = entry.get("variables") or {}
+    for name in re.findall(r"{([^}]+)}", url):
+        default = (variables.get(name) or {}).get("default")
+        if default is None:
+            return "", url          # unresolvable without a runtime value
+        url = url.replace("{" + name + "}", str(default))
+    # A relative server ("/api/v3") only means something against the spec's own URL.
+    if not url.startswith("http") and spec_source.startswith(("http://", "https://")):
+        url = urljoin(spec_source, url)
+    return url, ""
+
+
+def endpoint_base_url(method: str, path: str, default: str = "") -> str:
+    """The base URL for ONE endpoint: its per-operation server override, else the spec's own.
+    Raises when the operation's server is templated and could not be resolved."""
+    info = ENDPOINT_SCHEMAS.get((method.upper(), path)) or {}
+    if info.get("server_template"):
+        raise ValueError(
+            f"{method.upper()} {path} is served from {info['server_template']}, whose server "
+            f"variable has no documented default. The host cannot be determined from the spec, "
+            f"so this call is refused rather than sent to a guessed host."
+        )
+    return info.get("server") or default
 
 
 def _parameter_any_of_groups(description: str, params: list[dict]) -> list[dict]:
@@ -797,8 +882,12 @@ def _example_from_schema(schema: dict, _depth: int = 0) -> object:
 # Char budgets for a rendered schema tree. Sized against real specs: across Calendly's 61 endpoints
 # a FULL expansion is 595 chars at the median and 2406 at the worst, so a single-endpoint answer
 # almost never truncates; the per-candidate cap is what keeps a 5-hit discovery listing bounded.
-TREE_BUDGET_SINGLE = 4000    # one endpoint in focus — room for the whole tree
-TREE_BUDGET_MULTI = 900      # per endpoint in a multi-candidate listing
+# Budgets follow the ACTIVE backend (provider.CONTEXT_PROFILES): DeepSeek holds 1M tokens, the
+# Ollama fallback 8192. `_apply_context_profile()` re-reads them after a downgrade, so a fallback
+# tightens the budgets instead of overflowing the local model.
+_PROFILE = provider.context_profile()
+TREE_BUDGET_SINGLE = _PROFILE["tree_single"]   # one endpoint in focus — room for the whole tree
+TREE_BUDGET_MULTI = _PROFILE["tree_multi"]     # per endpoint in a multi-candidate listing
 TREE_MAX_DEPTH = 12          # deepest real nesting seen is 6; this only stops pathological specs
 
 def _schema_tree(schema: dict, budget: int, max_depth: int = TREE_MAX_DEPTH) -> tuple[list[str], dict]:
@@ -902,16 +991,20 @@ def _tree_block(schema: dict, budget: int, what: str) -> str:
         out += (f"\n[note] self-referential schema(s) not re-expanded: {', '.join(meta['cycles'])}")
     return out
 
-# qwen2.5:7b runs at num_ctx=8192 TOKENS, covering prompt + generation. At ~3.5 chars/token this
-# leaves room for a ~5k-token prompt and still ~3k tokens to answer in. Anything past this is
-# silently dropped by the runtime — the model would answer from a prompt whose tail it never saw.
-MODEL_PROMPT_CHARS = 18000
+# The ceiling on an assembled prompt, per backend. On the Ollama fallback this is a hard physical
+# limit: qwen2.5:7b runs at num_ctx=8192 TOKENS covering prompt AND generation, and anything past it
+# is dropped by the runtime — the model answers from a prompt whose tail it never saw. On DeepSeek
+# (1M) it is no longer physical, but it stays as a runaway guard: `_fit_prompt` is a TRUTHFULNESS
+# mechanism (it makes truncation announce itself), not a size hack, so it survives any context size.
+MODEL_PROMPT_CHARS = _PROFILE["prompt_chars"]
 
-def _fit_prompt(prompt: str, limit: int = MODEL_PROMPT_CHARS) -> str:
+def _fit_prompt(prompt: str, limit: int | None = None) -> str:
     """Last line of defence before any llm.invoke: measure the assembled prompt and, if it exceeds
     what the context window can hold, cut it and SAY SO — in the prompt (so the model reports it)
     and on stdout (so the user learns it even if the 7B forgets to mention it). Overflow that isn't
     announced is the worst case: the model answers confidently from a prompt it only half received."""
+    # Read the module value at CALL time, not as a default: a provider downgrade retunes it.
+    limit = MODEL_PROMPT_CHARS if limit is None else limit
     if len(prompt) <= limit:
         return prompt
     print(f"  [!] context limit: the grounded prompt was {len(prompt)} chars, cut to {limit}. "
@@ -922,13 +1015,26 @@ def _fit_prompt(prompt: str, limit: int = MODEL_PROMPT_CHARS) -> str:
             "that the spec data was truncated, and tell the user to consult the API documentation "
             "for the remaining fields.")
 
-def response_tree(method: str, path: str, budget: int = TREE_BUDGET_SINGLE) -> str:
+def _apply_context_profile() -> None:
+    """Re-read the budgets for the active backend. Called after a provider downgrade: budgets sized
+    for DeepSeek's 1M would silently overflow the 8k local model — precisely the unannounced
+    starvation this project exists to prevent."""
+    global _PROFILE, TREE_BUDGET_SINGLE, TREE_BUDGET_MULTI, MODEL_PROMPT_CHARS
+    _PROFILE = provider.context_profile()
+    TREE_BUDGET_SINGLE = _PROFILE["tree_single"]
+    TREE_BUDGET_MULTI = _PROFILE["tree_multi"]
+    MODEL_PROMPT_CHARS = _PROFILE["prompt_chars"]
+
+
+def response_tree(method: str, path: str, budget: int | None = None) -> str:
     """Fully-nested response shape for an endpoint, budget-capped and labeled if cut."""
+    budget = TREE_BUDGET_SINGLE if budget is None else budget
     info = ENDPOINT_SCHEMAS.get((method.upper(), path)) or {}
     return _tree_block(info.get("response") or {}, budget, "response schema")
 
-def request_tree(method: str, path: str, budget: int = TREE_BUDGET_SINGLE) -> str:
+def request_tree(method: str, path: str, budget: int | None = None) -> str:
     """Fully-nested request-body shape for an endpoint, budget-capped and labeled if cut."""
+    budget = TREE_BUDGET_SINGLE if budget is None else budget
     info = ENDPOINT_SCHEMAS.get((method.upper(), path)) or {}
     return _tree_block(info.get("request") or {}, budget, "request schema")
 
@@ -1433,6 +1539,11 @@ def parse_openapi(spec_source: str) -> ApiSpec:
                     seen.add(key)
                     params.append(p)
             scopes, auth_schemes = _op_security(op, spec.get("security"))
+            # Server override, operation level first, then path-item level (OpenAPI allows both).
+            op_server, op_server_template = _server_url(
+                op.get("servers") or (ops.get("servers") if isinstance(ops, dict) else None),
+                spec_source,
+            )
             media = _request_media_type(op)
             if not media and _op_request_schema(op) is not None:
                 # Swagger 2.0 falls back to the document-level `consumes`
@@ -1444,6 +1555,10 @@ def parse_openapi(spec_source: str) -> ApiSpec:
                 "response": _op_response_schema(op),
                 "scopes": scopes,
                 "auth_schemes": auth_schemes,
+                # Per-operation host. Empty means "use the spec's base_url"; a template means the
+                # host is only knowable at runtime, and the call must be refused, not guessed.
+                "server": op_server,
+                "server_template": op_server_template,
                 # An explicit empty security array means this operation is intentionally public,
                 # even when the rest of the API has document-level authentication.
                 "security_explicit_none": op.get("security") == [],
@@ -1947,10 +2062,19 @@ def run_grounded_call(e: Endpoint, base_url: str) -> None:
         headers["Cookie"] = "; ".join(f"{key}={value}" for key, value in cookies.items())
 
     # 6. Assemble the full URL (after any query-placed credential is in `query`).
-    if not base_url:
+    #    Honour a per-operation server override — some APIs host uploads, downloads and OAuth on
+    #    different hosts than the main base URL.
+    try:
+        call_base = endpoint_base_url(e.method, e.path, base_url)
+    except ValueError as exc:
+        print(f"  ({exc}; cancelling)")
+        return
+    if not call_base:
         print("  (no base_url on this spec - can't build an absolute URL; cancelling)")
         return
-    url = base_url.rstrip("/") + path + ("?" + urlencode(query) if query else "")
+    if call_base.rstrip("/") != (base_url or "").rstrip("/"):
+        print(f"  [note] this endpoint is served from {call_base}, not the spec's {base_url}.")
+    url = call_base.rstrip("/") + path + ("?" + urlencode(query) if query else "")
     host = urlparse(url).netloc
 
     ctype = (ENDPOINT_SCHEMAS.get((e.method, e.path)) or {}).get("content_type") or ""
@@ -1990,6 +2114,11 @@ if __name__ == "__main__":
     last_spec: ApiSpec | None = None   # most recent onboarding result, for the `extract` command
     last_endpoint: Endpoint | None = None   # endpoint the previous turn settled on, for follow-ups
     list_cursor = 0                    # how far the user has paged through the endpoint list
+
+    # Confirm the backend before the first question, and SAY which one answered. A quiet
+    # downgrade to the 7B local model would still produce confident-looking answers.
+    verify_provider()
+    print(provider.status_banner())
 
     print("Agent ready. Type 'end session' to quit.")
     while True:

@@ -8,9 +8,14 @@ origin, confirmation, response rendering, and Chat handoff are caught before man
 from __future__ import annotations
 
 import json
+import os
 from pathlib import Path
 import sys
 from typing import Any, Iterable
+
+# AppTest runs the real app, whose startup probes the LLM backend. Keep this suite network-free:
+# ~12 app runs would otherwise fire ~12 live API calls. Must be set before streamlit_app imports.
+os.environ["LLM_SKIP_PROBE"] = "1"
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 

@@ -1,10 +1,14 @@
 # SaaS Onboarding Agent
 
-**A local, agentic assistant that reads a SaaS product's API docs and bootstraps a real, grounded integration — no cloud, no API keys, no cost.**
+**An agentic assistant that reads a SaaS product's API docs and bootstraps a real, grounded integration.**
 
-Point it at a docs URL or an OpenAPI spec. It extracts a structured API spec (base URL, auth, endpoints), answers "which endpoint does X / what's the payload," and — on request — makes a **real, authenticated HTTP call** on your behalf. Runs entirely on a local 7B model via [Ollama](https://ollama.com).
+Reasoning runs on the **[DeepSeek](https://platform.deepseek.com) API** by default, and falls back to a **local model via [Ollama](https://ollama.com)** whenever DeepSeek isn't reachable — announced loudly, never silently. Set no API key and it runs fully local, exactly as it originally did. Retrieval embeddings are always local.
 
-> **The engineering focus:** making a *small* local model behave reliably — no hallucinated endpoints, no leaked secrets, no fabricated results. The interesting work is the guardrails, not the happy path.
+Point it at a docs URL or an OpenAPI spec. It extracts a structured API spec (base URL, auth, endpoints), answers "which endpoint does X / what's the payload," and — on request — makes a **real, authenticated HTTP call** on your behalf.
+
+> **The engineering focus:** making a model behave *reliably* — no hallucinated endpoints, no leaked secrets, no fabricated results, and no silent degradation. The guardrails were built against a 7B local model, where every one of those failures showed up in practice; they are backend-independent, and the 7B is still the fallback.
+
+> **Privacy:** with DeepSeek configured, prompts leave your machine — documentation text, endpoint schemas, your questions, and (when a real API call fails and you ask for a diagnosis) a redacted excerpt of the **response body**, which may contain your own account data. **Credentials never leave**: tokens live in a module-level `SECRETS` dict, never enter message history, and are substituted only inside the HTTP boundary. Run with `LLM_PROVIDER=ollama` — or simply no API key — to keep everything on the machine.
 
 ---
 
@@ -61,7 +65,8 @@ flowchart TD
 | 📉 | **Report coverage — extraction fails silently** | An unresolved `$ref` renders as `{}`; a `$ref` parameter is skipped; scopes in prose come back `[]`. Nothing raises — the agent just describes a smaller, emptier API than the real one, and you find out several turns later via a confidently wrong answer. `spec_coverage()` prints what the parse actually *yielded* (endpoints, how many carry auth/params/schemas, plus a `$ref` audit: resolved / broken / remote). A scraped spec is labelled `SCRAPED, NOT PARSED` — its zeros are structural, not a parser bug. |
 | 🗺️ | **OpenAPI-first — and *find* the spec** | If a spec exists, parse it deterministically (URL or local file, JSON **or** YAML). Doc portals export *pieces* of a spec by appending a pointer to its own path (`…/openapi.yaml/components/schemas/Event`); `_spec_ancestors` walks structurally back up to the spec itself, and every candidate is still validated. On that URL it's the difference between 12 fabricated endpoints and the real **61**. |
 | 🧭 | **Intent routing + RAG** | A 7B can't be trusted to pick tools, so the REPL routes per turn. Discovery uses embeddings (`nomic-embed-text`, in-memory cosine) to retrieve the real endpoints instead of letting the model confabulate from a truncated context. |
-| 🏠 | **Fully local** | Ollama = no paid API, no data leaves the machine, runs on an 8 GB consumer GPU. |
+| 🌐 | **One spec can mean several hosts** | OpenAPI lets an operation override `servers[]`, and dropping that builds a URL that looks right and 404s for a reason the request doesn't show. Box's top-level server is `api.box.com/2.0`, but uploads live on `upload.box.com/api/2.0` and OAuth on `account.box.com/api/oauth2` — 14 operations across four other hosts. `endpoint_base_url()` is the single resolver both call paths use; a server template with no documented default is **refused, not guessed**, because a plausible wrong host is worse than a stopped call. |
+| 🔀 | **Swappable backend, announced fallback** | DeepSeek by default, local Ollama when it isn't reachable. A silent downgrade would be the worst failure here — both backends answer in the same authoritative voice — so the fallback is sticky, logged, and shown in the CLI banner and the sidebar. Embeddings stay local: DeepSeek has no embedding endpoint. |
 
 The routing is an honest *reliability substitute* for a weak model — with a frontier model you'd delete most of it and give the agent a `search_endpoints` tool.
 
@@ -71,9 +76,21 @@ The routing is an honest *reliability substitute* for a weak model — with a fr
 
 **Prereqs:** Python ≥ 3.14 · [uv](https://docs.astral.sh/uv/) · [Ollama](https://ollama.com) with models pulled:
 ```bash
-ollama pull qwen2.5:7b        # agent / chat model
-ollama pull nomic-embed-text  # embeddings for discovery RAG (falls back to keyword if absent)
+ollama pull qwen2.5:7b        # chat fallback when DeepSeek is unavailable
+ollama pull nomic-embed-text  # embeddings for discovery RAG — always local (falls back to keyword if absent)
 ```
+
+**Choosing a backend.** Create a gitignored `.env` in the repo root:
+```bash
+DEEPSEEK_API_KEY=sk-...       # omit entirely to run local-only on Ollama
+```
+| var | default | meaning |
+|---|---|---|
+| `LLM_PROVIDER` | `auto` | `auto` prefers DeepSeek and falls back to Ollama; `deepseek` / `ollama` pin one |
+| `DEEPSEEK_MODEL` | `deepseek-v4-flash` | any DeepSeek chat model |
+| `OLLAMA_MODEL` | `qwen2.5:7b` | the local fallback model |
+
+With no key, it runs entirely local exactly as before — and *says* it is doing so.
 ```bash
 uv run python agent.py        # interactive agent — the main program
 #   type a docs URL or local spec path (JSON/YAML); ask it to describe / find / test endpoints
@@ -107,8 +124,11 @@ Credentials stay in local session memory, never enter the model prompt, and are 
 and traces. One credential is reused across endpoints with the same API host and auth scheme during
 the browser session; it is not written to disk or retained in the process-global HTTP cache after a
 request. Trace bundles can contain API response data and should be reviewed before sharing.
-Failed response bodies can also be sent to the local Ollama model for correction guidance, so they
-may contain API/user data even though credentials remain excluded.
+Failed response bodies can also be sent to the chat model for correction guidance, so they may
+contain API/user data even though credentials remain excluded. **When the backend is DeepSeek that
+excerpt leaves your machine**, along with the documentation text and endpoint schemas in every
+prompt; credentials still never do. Run with `LLM_PROVIDER=ollama` (or no `DEEPSEEK_API_KEY`) to
+keep everything local.
 Langfuse remains a useful later persistence/evaluation backend for these same spans, while the local
 bundle makes a user session debuggable now without another service.
 
@@ -130,14 +150,17 @@ The regression suite is split by failure boundary:
 uv run python tests/test_call_fidelity.py
 uv run python tests/test_mention_check.py
 uv run python tests/test_onboard_evidence.py
+uv run python tests/test_provider_fallback.py
 uv run python tests/test_ui_service.py
 uv run python tests/test_streamlit_workflows.py
 ```
 
 Those checks are network-free and cover parsing fidelity, grounding, onboarding recovery,
-authentication placement, request validation, credential isolation/redaction, and complete
-Streamlit prepare/confirm/result/diagnosis journeys. To exercise the installed Ollama embedding and
-chat models as well—without making an external API call—run:
+authentication placement, request validation, credential isolation/redaction, backend selection and
+the announced fallback, and complete Streamlit prepare/confirm/result/diagnosis journeys. They stay
+network-free by design: `AppTest` runs the real app, so `LLM_SKIP_PROBE=1` stops its startup backend
+check from firing a live API call on every simulated app run. To exercise the installed Ollama
+embedding and chat models as well—without making an external API call—run:
 
 ```bash
 uv run python tests/test_live_agent_journeys.py
@@ -149,13 +172,13 @@ uv run python tests/test_live_agent_journeys.py
 
 Deliberately scoped as a **bootstrapping accelerator and portfolio piece, not a production tool.**
 
-- **Built for small-to-moderate APIs.** The whole thing runs on a local 7B at `num_ctx=8192`, so an endpoint's full documentation — every parameter, plus its request and response schema expanded to *all* nested levels — has to fit in a few thousand tokens. That holds comfortably for typical SaaS specs (across Calendly's 61 endpoints a complete nested response tree is ~600 chars at the median, ~2.4 KB at the worst). A very large or deeply nested API — sprawling polymorphic schemas, dozens of levels, huge `oneOf` unions — will exceed that budget on a single machine with 8 GB VRAM. It degrades rather than breaks: the schema is cut to fit and **labelled `[!] TRUNCATED`** in the same breath, so the model states plainly that it is not the full schema and points you at the vendor's docs, instead of presenting a partial API as a complete one. Bigger APIs want a bigger context window, not a code change.
+- **Spec size is handled by retrieval, not by context.** A discovery turn sends the top-`k` retrieved endpoints, never the whole API, so per-turn cost is a function of `k` rather than of the spec: Stripe's **594 operations** parse in 5.9s and cost ~6k tokens a turn, where sending all of them would be ~394k. What *does* have to fit is a single endpoint's full documentation — every parameter plus request and response schemas expanded to all nested levels — and across Calendly's 61 endpoints a complete nested response tree is ~600 chars at the median, ~2.4 KB at the worst. Budgets follow the active backend (DeepSeek 1M vs the fallback's 8192), so a downgrade tightens them instead of overflowing the local model. When a schema genuinely doesn't fit, it degrades rather than breaks: cut to fit and **labelled `[!] TRUNCATED`** in the same breath, so the model states plainly that it is not the full schema and points you at the vendor's docs, instead of presenting a partial API as a complete one.
 - **Output grounding assumes the spec is ground truth.** `verify_endpoint_mentions` validates an answer *against the parsed spec*, so it is useless when the spec itself is the fabrication — a scraped `POST /scheduled_events` gets certified as real. That assumption is precisely what the upstream evidence gate exists to protect, and why a scraped spec is labelled as uncorroborated rather than merely under-annotated.
 - **Discovery is only as good as a small local embedder** — vocabulary-overlap queries land; hard synonym leaps ("set up a video call" → *meeting*) can miss.
 - **Session state is in-memory** (`MemorySaver`) — a restart loses history; the RAG index rebuilds once per spec per session (~45s, no disk cache yet).
 - **Large *scraped* doc sets are front-truncated** before extraction; the clean lane is OpenAPI. Scrape fallback is noisy on sprawling hypermedia docs (e.g. GitHub) — an accepted trade-off.
 - **Verified against:** deterministic OpenAPI parse (Swagger Petstore 2.0 **and** 3.0, Calendly 61-endpoint spec, Zoom 184-endpoint spec); secret-handling proven end-to-end on `httpbingo.org/bearer`. Real third-party `200`s shown on public/no-auth endpoints.
-- **Call-fidelity audit:** `tests/test_call_fidelity.py` asserts the parser keeps every fact an HTTP request depends on — where the credential goes (`apiKey in header api_key` ≠ `Bearer`), request bodies in both OpenAPI 3 and Swagger 2.0 layouts, media types, nested required fields, validation constraints, `deprecated`. Runs against pinned specs in `tests/fixtures/` (pinned deliberately — a hosted spec that gains endpoints between runs makes a vendor release look like a regression).
+- **Call-fidelity audit:** `tests/test_call_fidelity.py` asserts the parser keeps every fact an HTTP request depends on — where the credential goes (`apiKey in header api_key` ≠ `Bearer`), request bodies in both OpenAPI 3 and Swagger 2.0 layouts, media types, nested required fields, validation constraints, `deprecated`. Runs against pinned specs in `tests/fixtures/` (pinned deliberately — a hosted spec that gains endpoints between runs makes a vendor release look like a regression): Calendly (prose scopes, ~500 `$ref`s), Box (OAuth2, multi-host per-operation servers, 296 operations), both Petstores (Swagger 2.0 vs OpenAPI 3 layouts), and `auth_variants.yaml` (credential placements).
 
 **Shipped:** local JSON/YAML specs · intent routing + RAG discovery · method-aware matching (`update`→PATCH) · endpoint pagination · last-endpoint memory for follow-ups · fully-nested schema expansion with announced truncation · evidence gate before extraction · spec walk-up from a pointer URL · output-side endpoint verification · scraped-vs-parsed provenance in the coverage report · per-turn error safety net.
 
@@ -165,15 +188,15 @@ Deliberately scoped as a **bootstrapping accelerator and portfolio piece, not a 
 
 ## Tech stack
 
-**Python 3.14** · **Streamlit** · **LangGraph** (`create_react_agent`, `interrupt`, `MemorySaver`) · **Ollama** (`qwen2.5:7b`, `nomic-embed-text`) · **Pydantic** (constrained extraction) · **requests + BeautifulSoup** (scraping) · **pyyaml** · **uv** (packaging).
+**Python 3.14** · **Streamlit** · **LangGraph** (`create_react_agent`, `interrupt`, `MemorySaver`) · **DeepSeek** (`deepseek-v4-flash`) with **Ollama** fallback (`qwen2.5:7b`, `nomic-embed-text`) · **Pydantic** (constrained extraction) · **requests + BeautifulSoup** (scraping) · **pyyaml** · **uv** (packaging).
 
 | File | Role |
 | :--- | :--- |
 | **`agent.py`** | The project. ReAct agent + tools (`fetch_url`, `make_api_call`, `authorize`), OpenAPI-first `onboard()`, intent-routing REPL, RAG discovery index. |
 | **`streamlit_app.py`** | Browser UI: progress, grounded chat, endpoint explorer, safe real-call builder, event log, and downloadable traces. |
 | **`ui_service.py`** | Non-terminal chat routing, trace spans, request preparation/execution, safe previews, and redaction. |
+| **`provider.py`** | Owns every model construction: DeepSeek-or-Ollama selection, the live probe, and the sticky, announced fallback. |
 | **`scraper.py`** | `fetch_text` (strips boilerplate, returns text + links) and `crawl` (BFS over doc pages). |
-| **`extract.py` / `main.py`** | One-shot prose-summary path + its CLI entry point. |
 
 ---
 

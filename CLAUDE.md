@@ -2,17 +2,19 @@
 
 An agent that reads a SaaS product's API documentation and bootstraps an integration:
 it explores the docs, extracts a **structured API spec** (base URL, auth method, endpoints),
-and can make **real, grounded API calls** on the user's behalf. Runs fully local via Ollama.
+and can make **real, grounded API calls** on the user's behalf. Reasoning runs on the DeepSeek API
+by default and falls back to a local Ollama model; retrieval embeddings are always local.
 
 ## How to run
 - `uv run streamlit run streamlit_app.py` — the browser UI: onboard with staged progress, chat
   against the spec, inspect endpoints, prepare/confirm real calls, and view/download redacted logs.
-- `uv run python main.py --url <docs-url>` — one-shot prose summary of an API's docs.
 - `uv run python tests/test_call_fidelity.py [spec ...]` — audit that the parser keeps everything a
   real HTTP call needs (auth placement, bodies, media types, constraints). Defaults to
   `tests/fixtures/`; non-zero exit on a HIGH finding.
 - `uv run python tests/test_onboard_evidence.py [--live]` — the onboarding guards: the evidence gate,
   spec-ancestor walk-up, and scraped-vs-parsed coverage wording. Network-free without `--live`.
+- `uv run python tests/test_provider_fallback.py` — backend selection and the announced fallback
+  (sticky downgrade, explicit-choice vs degrade, local embeddings). Network-free; invokes no model.
 - `uv run python tests/test_ui_service.py` and
   `uv run python tests/test_streamlit_workflows.py` — network-free service and browser-journey
   regressions, including auth variants, credential lifecycle/redaction, reruns, and call handoff.
@@ -50,19 +52,31 @@ and can make **real, grounded API calls** on the user's behalf. Runs fully local
   The REPL loop routes each turn by **intent** (see Patterns): describe -> spec lookup, discovery ->
   RAG search, test/call -> the tool-agent. The whole per-turn body is wrapped in a safety net so no
   single turn (bad input, model/network error, Ctrl+C) can kill the session.
-- **extract.py** — simplest extractor: one LLM call over the first 4000 chars of a page -> prose summary.
 - **scraper.py** — `fetch_text` (requests + BeautifulSoup, strips nav/footer boilerplate, returns
   text **and** same-host links) and `crawl` (BFS over same-section doc pages).
-- **llm.py** — a tiny ChatOllama smoke-test; not part of the main flow.
-- **main.py** — CLI entry point for the one-shot `extract.py` path (argparse `--url`).
+- **provider.py** — owns every model construction: DeepSeek-or-Ollama selection, the live probe,
+  and the sticky, announced fallback. No other module builds a model.
 
-## Models (Ollama)
-- **agent.py** uses `qwen2.5:7b` (temperature 0, num_ctx 8192) — this is the model that matters.
-- **agent.py** also uses `nomic-embed-text` for endpoint-discovery RAG (see Patterns). Pull it with
-  `ollama pull nomic-embed-text` — without it, discovery degrades to keyword matching (no crash).
-- `extract.py` / `llm.py` use `qwen2.5-coder:7b`. (Inconsistent on purpose-of-history; the agent path
-  is the current one.)
+## Models
+**`provider.py` owns every model construction** — no other module builds one. Chat goes to DeepSeek
+when configured and to local Ollama otherwise; embeddings are always local.
+- Env: `LLM_PROVIDER` (`auto` default | `deepseek` | `ollama`), `DEEPSEEK_API_KEY`,
+  `DEEPSEEK_MODEL` (default `deepseek-v4-flash`), `OLLAMA_MODEL` (default `qwen2.5:7b`).
+  Read from `.env` at the repo root, which is gitignored.
+- `LLM_SKIP_PROBE=1` makes `provider.probe()` a no-op. `AppTest` runs the real app, so without it
+  `tests/test_streamlit_workflows.py` would fire ~12 live API calls and stop being network-free.
+  It leaves `probed` False, so the status honestly reads `unverified` rather than `confirmed`.
+- **`nomic-embed-text` stays on Ollama** for endpoint-discovery RAG — DeepSeek has no embedding
+  endpoint. Local retrieval + remote reasoning is deliberate, not a leftover. Pull it with
+  `ollama pull nomic-embed-text`; without it, discovery degrades to keyword matching (no crash).
+- `extract.py`, `llm.py` and `main.py` were deleted (2026-09-01): a pre-agent prose-summary path and
+  an Ollama smoke test, both superseded. The smoke test's job is now `provider.probe()` plus the
+  startup banner. This is why `qwen2.5-coder:7b` no longer appears anywhere.
 - Do **not** pull the 14b models — the machine has 8GB VRAM and won't fit them.
+- **Thinking mode must stay off.** DeepSeek V4 enables it by default at effort `high`, and it both
+  rejects the forced `tool_choice` that `with_structured_output()` needs (HTTP 400) and *silently*
+  ignores `temperature`/`top_p`/penalties. The first breaks the extractor loudly; the second breaks
+  determinism quietly, which is worse. `provider._THINKING_OFF` is passed at every construction.
 
 ## Patterns that matter here
 - **Event logs and detailed traces are different layers.** Event logs record concise
@@ -127,6 +141,32 @@ and can make **real, grounded API calls** on the user's behalf. Runs fully local
   while implying the endpoints themselves are solid and merely under-annotated. They aren't.
   `spec_coverage` says `SCRAPED, NOT PARSED`, that the zeros are expected, and that nothing is
   corroborated; it also drops the `$ref` tally, which is vacuous when `_SPEC_ROOT` is `{}`.
+- **A model fallback must announce itself, like a scraped spec does.** DeepSeek and a local 7B answer
+  in the same authoritative voice, so a silent downgrade is this project's worst failure: every
+  guard still passes, every answer still reads as confident, and the capability behind it quietly
+  collapsed. `provider.chat_model()` resolves from config only (network-free, so the offline suites
+  stay offline); `provider.probe()` makes one tiny live call and may downgrade. Both record a
+  `reason`. `agent.verify_provider()` re-binds `llm`/`extractor`/`agent` after a downgrade — a stale
+  `agent` would keep calling the backend just proven dead. Entry points must surface it: the CLI
+  prints `status_banner()` before the first prompt, the UI logs WARNING once per browser session and
+  keeps a sidebar badge. **The downgrade is sticky** (`_DEEPSEEK_DISABLED`) — without that,
+  `chat_model()` re-resolves, sees a key present, and hands back a client on the dead backend,
+  erasing the fallback it just recorded. An explicit `LLM_PROVIDER=ollama` is a *choice*, not a
+  degrade, and is reported without the warning.
+- **Context budgets follow the ACTIVE backend, and retrieval is what makes them scale.**
+  `provider.CONTEXT_PROFILES` holds one row per backend; `agent._apply_context_profile()` re-reads it
+  inside `_bind_llm()`, so a downgrade TIGHTENS the budgets instead of handing an 8k model a prompt
+  sized for 1M. The `ollama` row is exactly the pre-DeepSeek values, so the local path never
+  regressed. Anything that consumed a budget as a **default argument** had to stop: defaults bind at
+  `def` time, so `_fit_prompt`, `response_tree`, `request_tree` and `_chunks` now take `None` and
+  read the module value at CALL time. Measured effect of the retune on the pinned Calendly spec:
+  `TREE_BUDGET_MULTI` 900 -> 3000 took an 8-candidate discovery prompt from **6 of 8 candidates
+  truncated to 0**, for 11,906 -> 16,969 chars (~4.2k tokens, 0.4% of DeepSeek's context).
+  **Retrieval stays even though the whole spec now fits.** All 61 Calendly endpoints at full detail
+  are ~28k tokens — 2.8% of context — so sending everything is affordable *here*. It is not the
+  design: retrieval makes per-turn cost a function of `k`, not of spec size, so a 1000-endpoint API
+  costs the same per turn as a 60-endpoint one. Sending the whole spec scales input tokens and
+  needle-in-a-haystack risk linearly with the API. Keep the index.
 - **Grounding guards.** `make_api_call` refuses paths whose segments never appeared in fetched docs
   (`DOC_CORPUS`); the system prompt forbids inventing endpoints or fabricating tool results.
 - **Check the model's OUTPUT, not just its input.** The grounding prompts forbid inventing
@@ -180,7 +220,10 @@ and can make **real, grounded API calls** on the user's behalf. Runs fully local
   against any spec (`uv run python tests/test_call_fidelity.py [spec ...]`); it defaults to the
   pinned specs in `tests/fixtures/` and exits non-zero on a HIGH finding. Pin fixtures rather than
   auditing a live URL: Calendly's hosted spec grew 56→61 endpoints between two sessions, and a
-  moving target makes a vendor's feature launch look like a parser regression.
+  moving target makes a vendor's feature launch look like a parser regression. Fixtures:
+  `calendly.yaml` (prose scopes, ~500 `$ref`s), `box-openapi3.json` (OAuth2, multi-host
+  per-operation servers, 296 ops), both Petstores (Swagger 2.0 vs 3.0 layouts), `auth_variants.yaml`
+  (credential placements).
   It found two bugs that produced confident falsehoods:
   - **Swagger 2.0 layouts differ, and missing them reads as an assertion.** In 2.0 the request body
     is a `parameters` entry (`in: body` / `in: formData`), and the response schema hangs straight
@@ -204,6 +247,26 @@ and can make **real, grounded API calls** on the user's behalf. Runs fully local
   `user` is required", and **nested** required fields — `request_required()` is top-level by
   contract, so `_schema_tree` marks `required` per object, which is the only place `invitee.email`
   shows up.
+- **One spec can mean several HOSTS.** OpenAPI lets an operation (or a path item) override
+  `servers[]`, and dropping that builds a URL that looks right and 404s for a reason the request
+  does not show. Box's top-level server is `api.box.com/2.0`, but 14 operations live elsewhere:
+  uploads on `upload.box.com/api/2.0`, OAuth on `api.box.com` and `account.box.com/api/oauth2`, zip
+  content on `dl.boxcloud.com/2.0`. `_server_url` resolves an entry (substituting server-variable
+  `default`s — Box's `{box-upload-server}` defaults to `upload.box.com`), `parse_openapi` stores it
+  per endpoint, and `endpoint_base_url()` is the single resolver both call paths use. A template
+  with no default is NOT guessed: it is stored as `server_template` and the call is refused, because
+  a plausible wrong host is worse than a stopped call. The fidelity audit now checks each override
+  was CAPTURED (HIGH if dropped) rather than merely that the document has them.
+- **A prose fallback that fires everywhere will eventually match nothing-in-particular.**
+  `_doc_scopes` only runs when `security[]` yields nothing — on Calendly that is every endpoint and
+  the prose is real. On Box no operation declares `security` at all, so the fallback ran against all
+  296 and invented two scopes: `` `scope` and `templateKey` `` matched because the CLOSING backtick
+  of one code span pairs with the OPENING backtick of the next (capturing `and`), and a prose phrase
+  was read as an identifier (`manage enterprise properties`). Two guards, both conservative: the
+  colon is mandatory (every real form has one — Calendly `Required scopes: \`x\``, Zoom
+  `**Scope:** \`x\``), and a scope must be a TOKEN, so any capture containing whitespace is dropped.
+  Note the shape of this bug relative to the coverage rule below: there the danger is a zero that
+  looks like data; here it was a NON-zero that looked like data. `2/296` was worse than `0/296`.
 - **Distinguish "absent" from "empty".** `request_required` returns `None` (no body) vs `[]` (body,
   nothing required); `_op_security` returns scopes *and* scheme names, so a spec that names
   `{oauth2: []}` can still answer "oauth2 authenticates this" instead of "no auth documented".

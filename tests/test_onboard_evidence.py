@@ -116,6 +116,44 @@ check("a real parse is not labelled scraped", "SCRAPED" not in rep2)
 check("a real parse still reports $refs", "$refs" in rep2)
 check("a real parse reports its endpoints", "endpoints        " in rep2)
 
+print("\n=== prose-scope extraction does not invent scopes ===")
+# `_doc_scopes` is a FALLBACK that fires whenever security[] yields nothing, so on a spec that
+# documents no per-endpoint scopes it runs against all 296 operations. Box produced two confident
+# falsehoods that way: the closing backtick of one code span paired with the opening backtick of the
+# next ("by its `scope` and `templateKey`" -> scope 'and'), and a prose phrase was read as an
+# identifier. Both real forms carry a colon, and a scope is a token, never a phrase.
+SCOPE_CASES = [
+    ("Calendly form", "> #### Required scopes: `availability:read`", ["availability:read"]),
+    ("Zoom form", "**Scope:** `meeting:write:admin`", ["meeting:write:admin"]),
+    ("several scopes", "Required scopes: `a:read`, `b:write`", ["a:read", "b:write"]),
+    ("code span, no colon",
+     "Retrieves a metadata template by its `scope` and `templateKey` values.", []),
+    ("prose phrase is not an identifier",
+     "requires the `manage enterprise properties` scope", []),
+]
+for label, text, want in SCOPE_CASES:
+    check(f"{label}: {A._doc_scopes(text)!r}", A._doc_scopes(text) == want)
+
+parsed_box = A.parse_openapi(os.path.join(FIX, "box-openapi3.json"))
+box_scoped = [k for k, v in A.ENDPOINT_SCHEMAS.items() if v.get("scopes")]
+check("Box documents no per-endpoint scopes, so none are reported", box_scoped == [])
+
+print("\n=== per-operation server overrides reach the call path ===")
+# Box hosts uploads, downloads and OAuth on four hosts other than its top-level api.box.com/2.0.
+# Using base_url for those builds a plausible URL that 404s for a reason the request does not show.
+check("an override wins over base_url",
+      A.endpoint_base_url("POST", "/files/content", parsed_box.base_url)
+      == "https://upload.box.com/api/2.0")
+check("a templated override resolves via its documented default",
+      A.endpoint_base_url("POST", "/files/upload_sessions", parsed_box.base_url)
+      == "https://upload.box.com/api/2.0")
+check("OAuth lives on its own host",
+      A.endpoint_base_url("POST", "/oauth2/token", parsed_box.base_url) == "https://api.box.com")
+check("an ordinary endpoint still uses base_url",
+      A.endpoint_base_url("GET", "/users/me", parsed_box.base_url) == parsed_box.base_url)
+check("every documented override was captured",
+      sum(1 for v in A.ENDPOINT_SCHEMAS.values() if v.get("server")) == 14)
+
 if LIVE:
     print("\n=== LIVE. the real Stoplight URL now onboards cleanly ===")
     found = A.find_openapi_spec(STOPLIGHT)

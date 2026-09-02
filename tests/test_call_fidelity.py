@@ -59,9 +59,25 @@ def audit(name, path):
              str([s.get("url") for s in servers][:3]))
     if "{" in (parsed.base_url or ""):
         note("HIGH", name, "base_url holds an unsubstituted server variable", parsed.base_url)
-    op_servers = [f"{m} {p}" for m, p, op, item in ops if op.get("servers") or item.get("servers")]
-    if op_servers:
-        note("MED", name, "per-operation servers ignored", f"{len(op_servers)}: {op_servers[:3]}")
+    # A per-operation server override changes the HOST. Dropping it builds a confident wrong URL
+    # (Box: uploads live on upload.box.com while the top-level server is api.box.com/2.0), so check
+    # the parser CAPTURED each override rather than merely that the document has them.
+    missed, templated = [], []
+    for m, p, op, item in ops:
+        raw_servers = op.get("servers") or item.get("servers")
+        if not raw_servers:
+            continue
+        info = A.ENDPOINT_SCHEMAS.get((m.upper(), p)) or {}
+        if info.get("server_template"):
+            templated.append(f"{m} {p} -> {info['server_template']}")
+        elif not info.get("server"):
+            missed.append(f"{m} {p} -> {raw_servers[0].get('url')}")
+    if missed:
+        note("HIGH", name, "per-operation server dropped (call would go to the wrong host)",
+             f"{len(missed)}: {missed[:3]}")
+    if templated:
+        note("LOW", name, "per-operation server is templated with no default (call refused)",
+             f"{len(templated)}: {templated[:3]}")
 
     # --- auth: the credential must be SENDABLE, not just named -----------------------
     declared = ((raw.get("components") or {}).get("securitySchemes")

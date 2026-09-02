@@ -378,6 +378,19 @@ redacted = UI.redact_log_text("Authorization: Bearer secret-value token=abc123")
 check("secret-value" not in redacted and "abc123" not in redacted,
       "bearer tokens and token fields are redacted")
 
+# A provider's own error text is free prose and can carry the credential with no label in front of
+# it, which the Bearer/key= patterns above do not catch. The provider fallback `reason` embeds
+# exactly such an exception message before it reaches the event log.
+bare = UI.redact_log_text("Cause -> AuthError: api key sk-3f1abc9900112233445566778899aabb bad")
+check("sk-3f1abc9900112233445566778899aabb" not in bare,
+      "an unlabelled provider key in prose is redacted")
+stripe = UI.redact_log_text("used sk_test_51Abc123Def456Ghi789Jkl for the call")
+check("51Abc123Def456Ghi789Jkl" not in stripe,
+      "a bare test-mode key is redacted")
+innocuous = UI.redact_log_text("the sk-learn docs and a skateboard; sk-x is short")
+check(innocuous == "the sk-learn docs and a skateboard; sk-x is short",
+      "ordinary prose that merely starts with sk- is left alone")
+
 pretty_result = UI.parse_http_result(
     'Status: 400\nBody: {"message":"Invalid input","details":[{"parameter":"user"}]}'
 )
