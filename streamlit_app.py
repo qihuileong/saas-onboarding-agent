@@ -889,20 +889,22 @@ def _render_call_builder(
             hint = param.get("desc") or f"{location} parameter, {required}"
             if param_format:
                 hint += f" Expected format: {param_format}."
+            if location == "query" and str(param.get("type") or "").startswith("array"):
+                hint += " Separate multiple values with commas."
             default_value = param.get("default")
             if default_value is None:
                 default_value = param.get("example")
             value = st.text_input(
                 f"{param['name']} · {location} · {required}"
                 + (f" · {param_format}" if param_format else ""),
-                value="" if default_value is None else str(default_value),
+                value=UI.param_input_text(default_value),
                 help=hint,
                 key=_call_key(
                     namespace,
                     f"param::{endpoint.method}::{endpoint.path}::{location}::{param['name']}",
                 ),
             )
-            destinations[location][param["name"]] = value
+            destinations[location][param["name"]] = UI.parse_param_input(param, value)
 
         body_text = ""
         if info.get("request") is not None:
@@ -1597,7 +1599,16 @@ with st.sidebar:
         st.divider()
         _render_credential_manager(st.session_state.spec)
     st.divider()
-    st.caption("Runs locally with Ollama. No credential is sent to the language model.")
+    if provider.PROVIDER_STATUS["active"] == "deepseek":
+        st.caption(
+            "Questions, API docs and failed API responses may be sent to DeepSeek. "
+            "Credentials are never sent to the language model."
+        )
+    else:
+        st.caption(
+            "The language model runs locally with Ollama. "
+            "Credentials are never sent to it."
+        )
 
 st.title("SaaS API Onboarding Agent")
 st.write("Read an API spec, find the right endpoint, inspect its schema, and prepare grounded calls.")

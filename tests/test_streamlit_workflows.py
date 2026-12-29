@@ -714,6 +714,25 @@ check(
 )
 
 
+print("\n=== privacy notice follows the active backend ===")
+original_backend = UI.provider.PROVIDER_STATUS["active"]
+try:
+    for backend, expected, forbidden in (
+        ("deepseek", "may be sent to DeepSeek", "runs locally"),
+        ("ollama", "runs locally with Ollama", "sent to DeepSeek"),
+    ):
+        UI.provider.PROVIDER_STATUS["active"] = backend
+        notice_app = AppTest.from_file(str(ROOT.parent / "streamlit_app.py"), default_timeout=30)
+        notice_app.run()
+        captions = " ".join(caption.value for caption in notice_app.caption)
+        check(
+            expected in captions and forbidden not in captions,
+            f"the sidebar states where prompts go on {backend}",
+        )
+finally:
+    UI.provider.PROVIDER_STATUS["active"] = original_backend
+
+
 print("\n=== 7. public and unsupported-auth browser states ===")
 auth_variants = fresh_onboarded_app(AUTH_VARIANTS_SPEC)
 assert_no_exceptions(auth_variants, "the auth-variants fixture onboards in the browser")
@@ -739,6 +758,16 @@ confirm(auth_variants)
 check(
     not button(auth_variants, "Send real request").disabled,
     "confirmation alone enables a public request",
+)
+
+choose_endpoint(auth_variants, "GET /query-key")
+prepare(auth_variants)
+array_call = auth_variants.session_state["pending_call"]
+check(
+    array_call is not None
+    and "tags=red%2Cblue&" in array_call.url
+    and "ids=1&ids=2&" in array_call.url,
+    "prefilled array parameters reach the request in their documented wire form",
 )
 
 choose_endpoint(auth_variants, "GET /unsupported")

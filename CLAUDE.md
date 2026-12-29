@@ -18,40 +18,43 @@ by default and falls back to a local Ollama model; retrieval embeddings are alwa
 - `uv run python tests/test_ui_service.py` and
   `uv run python tests/test_streamlit_workflows.py` — network-free service and browser-journey
   regressions, including auth variants, credential lifecycle/redaction, reruns, and call handoff.
-- `uv run python tests/test_live_agent_journeys.py` — local Ollama embeddings + model answers against
-  the pinned Calendly spec; no third-party API call or credential.
+- `uv run python tests/test_mention_check.py` — output-side endpoint verification. Network-free.
+- `uv run python tests/test_live_agent_journeys.py` — local embeddings + real model answers against
+  the pinned Calendly spec. It uses whichever chat backend is configured, so with a DeepSeek key it
+  makes paid DeepSeek calls; set `LLM_PROVIDER=ollama` to exercise the local model.
 - `uv run python agent.py` — the interactive agent (the main program). Type a docs URL **or a local
   spec path** (`C:\...\openapi.json`, `./spec.yaml`, `file://...`; JSON or YAML), ask it to
   read/describe/find/test endpoints. Commands: `extract` (dump structured spec), `end session` (quit).
 - Deps are managed with **uv** (`pyproject.toml` + `uv.lock`), Python >= 3.14.
-- Requires a local **Ollama** server with the models pulled (see below).
+- Ollama serves the embeddings and the fallback chat model (see Models). With DeepSeek configured the
+  app still runs without it, but discovery drops to keyword matching.
 
 ## Key files
 - **streamlit_app.py** — browser UI and Streamlit session state. It deliberately uses a two-step
   prepare/confirm flow for real calls; credentials are session-scoped by API host + auth scheme, so
-  they follow endpoint changes without being shared across browser sessions or written to disk.
-  The sidebar credential manager is the single edit/replace/clear surface; Chat and API Call only
-  check that shared store and direct the user there when the required scheme is missing.
-  Explicit call commands in Chat add a namespaced, expandable request composer beneath the relevant
-  assistant message and prepopulate its documented inputs. Chat never switches tabs for these
-  calls. Calls selected from Chat append their results beneath the composer. Failed responses in
-  that linked flow are reviewed against the selected endpoint's schema and masked request, and the
-  local model drafts a corrected next request; the user must still prepare, inspect, and explicitly
-  send it. Calls
-  prepared directly in API Call remain standalone unless the user explicitly selects **Ask agent
-  to diagnose this response** after a failure.
-  The Debug & Traces tab separates transcript, detailed traces, and event log, with per-trace and
-  filtered-trace downloads in addition to the complete local debug bundle.
+  they follow endpoint changes without being shared across browser sessions or written to disk. The
+  sidebar credential manager is the single edit/replace/clear surface; Chat and API Call only check
+  that shared store and direct the user there when the required scheme is missing. Explicit call
+  commands in Chat add a namespaced, expandable request composer beneath the relevant assistant
+  message and prepopulate its documented inputs. Chat never switches tabs for these calls. Calls
+  selected from Chat append their results beneath the composer. Failed responses in that linked flow
+  are reviewed against the selected endpoint's schema and masked request, and the active chat model
+  drafts a corrected next request; the user must still prepare, inspect, and explicitly send it.
+  Calls prepared directly in API Call remain standalone unless the user explicitly selects **Ask
+  agent to diagnose this response** after a failure. The Debug & Traces tab separates transcript,
+  detailed traces, and event log, with per-trace and filtered-trace downloads in addition to the
+  complete local debug bundle.
 - **ui_service.py** — UI-safe reusable workflows: deterministic chat routing, call preparation and
   execution, Langfuse-shaped trace spans, credential-safe previews, and redaction. It contains no
   Streamlit imports.
-- **agent.py** — the heart of the project. A LangGraph ReAct agent (`create_react_agent`) with
-  three tools: `fetch_url` (read a docs page), `make_api_call` (real HTTP request),
-  `authorize` (human-in-the-loop credential prompt). Also holds the structured-extraction pipeline
-  and the OpenAPI-first onboarding flow (`onboard` -> `find_openapi_spec`/`parse_openapi`, else scrape).
-  The REPL loop routes each turn by **intent** (see Patterns): describe -> spec lookup, discovery ->
-  RAG search, test/call -> the tool-agent. The whole per-turn body is wrapped in a safety net so no
-  single turn (bad input, model/network error, Ctrl+C) can kill the session.
+- **agent.py** — the heart of the project. A LangGraph ReAct agent (`create_react_agent`) with three
+  tools: `fetch_url` (read a docs page), `make_api_call` (real HTTP request), `authorize`
+  (human-in-the-loop credential prompt). Also holds the structured-extraction pipeline and the
+  OpenAPI-first onboarding flow (`onboard` -> `find_openapi_spec`/`parse_openapi`, else scrape). The
+  REPL loop routes each turn by **intent** (see Patterns): describe -> spec lookup, discovery -> RAG
+  search, test/call -> `run_grounded_call`. The tool-agent handles only what no route claims. The
+  whole per-turn body is wrapped in a safety net so no single turn (bad input, model/network error,
+  Ctrl+C) can kill the session.
 - **scraper.py** — `fetch_text` (requests + BeautifulSoup, strips nav/footer boilerplate, returns
   text **and** same-host links) and `crawl` (BFS over same-section doc pages).
 - **provider.py** — owns every model construction: DeepSeek-or-Ollama selection, the live probe,
@@ -59,7 +62,8 @@ by default and falls back to a local Ollama model; retrieval embeddings are alwa
 
 ## Models
 **`provider.py` owns every model construction** — no other module builds one. Chat goes to DeepSeek
-when configured and to local Ollama otherwise; embeddings are always local.
+when configured and to local Ollama otherwise; embeddings are always local. The live check runs once,
+at startup: if DeepSeek fails later in a session, that turn errors rather than falling back.
 - Env: `LLM_PROVIDER` (`auto` default | `deepseek` | `ollama`), `DEEPSEEK_API_KEY`,
   `DEEPSEEK_MODEL` (default `deepseek-v4-flash`), `OLLAMA_MODEL` (default `qwen2.5:7b`).
   Read from `.env` at the repo root, which is gitignored.
@@ -87,11 +91,12 @@ when configured and to local Ollama otherwise; embeddings are always local.
   contain API/user data and must be reviewed before sharing. Langfuse can later persist/evaluate the
   same spans; it does not replace application progress/error logs.
 - **Response truncation is a model-context boundary, not a browser boundary.** Tool/CLI calls keep
-  `_do_http_call`'s 500-character default so a response cannot flood the local model context. The
-  Streamlit call builder passes `response_limit=None`: its result stays local, must remain valid JSON
-  for pretty rendering, and may be inspected in full. A failed-call review sends only the masked
-  request plus a redacted, bounded response excerpt to the local model; the full result remains in
-  Pretty/Raw response and the local trace. Do not reapply the tool excerpt limit to UI calls.
+  `_do_http_call`'s 500-character default so a response cannot flood the model context. The
+  Streamlit call builder passes `response_limit=None`: the full result is rendered locally, must
+  remain valid JSON for pretty rendering, and may be inspected in full. A failed-call review sends the
+  endpoint's documentation, the masked request and a redacted response excerpt (max 6,000 characters)
+  to the active chat model, so **on DeepSeek that excerpt leaves the machine**. The full result stays
+  in Pretty/Raw response and the local trace. Do not reapply the tool excerpt limit to UI calls.
 - **UI progress must reflect real stages.** `onboard(..., progress=callback)` and
   `find_openapi_spec(..., progress=callback)` report discovery, validation, parsing/scraping, and
   completion. Do not fake a timer-based progress bar; long embedding/LLM stages report before and
@@ -115,8 +120,9 @@ when configured and to local Ollama otherwise; embeddings are always local.
   prose come back `[]`. Nothing errors — the agent just describes a smaller, emptier API than the
   real one, and you find out several turns later via a confidently wrong answer. `spec_coverage()`
   prints what the parse actually YIELDED right after onboarding (endpoints, how many carry
-  auth/params/schemas, and a `$ref` audit: resolved / broken / remote), and flags an anomalous zero
-  with the usual cause. Treat a zero in that report as a parser bug until proven otherwise —
+  auth/params/schemas, and a `$ref` audit: resolved / broken / remote), and flags zero auth or zero
+  response schemas with the usual cause. Treat a zero in that report as a parser bug until proven
+  otherwise —
   **unless the spec was scraped**, where the zeros are structural and mean something else entirely
   (next bullet but two).
 - **Structured output beats fabrication — of FIELDS, not of EXISTENCE.** Extraction uses a Pydantic
@@ -178,13 +184,18 @@ when configured and to local Ollama otherwise; embeddings are always local.
   (host and base path stripped, `{uuid}`/`{id}` collapsed to `{}`, markdown punctuation trimmed —
   collapse templates BEFORE trimming, or a trailing `}` is eaten and nothing matches) and checks it
   against the spec, printing what's real on that path when it isn't. Every spec-answering route
-  goes through `grounded_answer()` so the check can't be forgotten at one of the three call sites.
+  goes through `grounded_answer_text()` (the REPL via `grounded_answer()`, the UI via `_ask_grounded()`)
+  so the check can't be forgotten at one call site. It appends a warning; it does not block the answer.
+  Free-form replies from the REPL's tool-agent are not checked.
   **Its blind spot:** it validates answers *against the spec*, so it is useless when the spec itself
   is the fabrication — a scraped `POST /scheduled_events` gets certified as real. Output-side
   grounding assumes the spec is ground truth; that assumption is what the evidence gate protects.
-- **Secrets never reach the model.** Tokens live in the module-level `SECRETS` dict (host -> token),
-  never in `messages`. The model uses the literal placeholder `{{TOKEN}}`; real values are substituted
-  only inside `make_api_call`. `authorize` obtains tokens via LangGraph `interrupt` (human in the loop).
+- **Secrets never reach the model.** Requests carry the literal placeholder `{{TOKEN}}`; the real
+  value is substituted only inside `_do_http_call`, at send time. In the REPL, tokens live in the
+  module-level `SECRETS` dict (host -> token), never in `messages`, and come from a hidden prompt
+  (`run_grounded_call`) or from `authorize` via LangGraph `interrupt`. In the UI they live in
+  Streamlit session state, and `execute_call` puts one in `SECRETS` only for the duration of the
+  request.
 - **OpenAPI-first.** If a machine-readable spec exists, parse it deterministically (no LLM);
   only fall back to LLM scraping when there's no spec. `parse_openapi`/`_load_spec` accept an
   http(s) URL **or a local file** (`file://` or a bare path), JSON **or YAML** (`yaml.safe_load`).
@@ -205,15 +216,15 @@ when configured and to local Ollama otherwise; embeddings are always local.
   schema sitting right there in the spec — the same silent-starvation shape as the dropped param
   descriptions. `_schema_tree` walks every level; `endpoint_listing` embeds the full tree
   (`TREE_BUDGET_SINGLE` when one endpoint is in focus, `TREE_BUDGET_MULTI` per candidate otherwise).
-  Two guards, and **both report rather than apply silently**: a char budget, and a cycle guard
-  keyed on `$ref` NAMES along the current branch (`_deref` only breaks ref→ref chains within one
-  call, so `User -> Organization -> User` would otherwise recurse forever). When either fires,
-  `_tree_block` appends a `[!] TRUNCATED` marker phrased for the model to relay, and every grounding
-  prompt instructs it to. `_fit_prompt` is the last line of defence before each `llm.invoke`: it
-  measures the assembled prompt against `MODEL_PROMPT_CHARS` and, if over, cuts it, tells the model
-  to say so, **and prints a warning itself** — never rely on the 7B to volunteer that its context was
-  clipped. This is the whole project's rule applied to context: a partial answer is fine, a partial
-  answer presented as complete is not.
+  Two guards, and **both report rather than apply silently**: a char budget, and a cycle guard keyed
+  on `$ref` NAMES along the current branch (`_deref` only breaks ref→ref chains within one call, so
+  `User -> Organization -> User` would otherwise recurse forever). When either fires, `_tree_block`
+  appends a `[!] TRUNCATED` marker phrased for the model to relay, and the spec-answering prompts
+  instruct it to (the two failed-call review prompts do not yet). `_fit_prompt` is the last line of
+  defence before each `llm.invoke`: it measures the assembled prompt against `MODEL_PROMPT_CHARS`
+  and, if over, cuts it, tells the model to say so, **and prints a warning itself** — never rely on
+  the 7B to volunteer that its context was clipped. This is the whole project's rule applied to
+  context: a partial answer is fine, a partial answer presented as complete is not.
 - **Keep everything a real CALL depends on, and audit that you did.** `tests/test_call_fidelity.py`
   walks each fact an HTTP request needs and asserts the parser CAPTURED it, comparing the raw
   document against `ENDPOINT_SCHEMAS`/`AUTH_SCHEMES` — not against the parser's own opinion. Run it
@@ -242,7 +253,8 @@ when configured and to local Ollama otherwise; embeddings are always local.
   Also carried now, each because its absence turns a documented rejection into a mystery: request
   media type (a JSON body sent to an `application/octet-stream` endpoint fails on content type, so
   `run_grounded_call` refuses rather than firing), `deprecated`, param constraints (`min`/`max`/
-  `pattern` — what a 422 is made of), array `style`/`explode` (`?t=a,b` vs `?t=a&t=b`), `readOnly`
+  `pattern` — what a 422 is made of), array `explode` (`?t=a,b` vs `?t=a&t=b`; other
+  `style`s are captured but not applied), `readOnly`
   (must NOT be sent), prose-only cross-parameter requirements such as "either `organization` or
   `user` is required", and **nested** required fields — `request_required()` is top-level by
   contract, so `_schema_tree` marks `required` per object, which is the only place `invitee.email`
@@ -257,6 +269,13 @@ when configured and to local Ollama otherwise; embeddings are always local.
   with no default is NOT guessed: it is stored as `server_template` and the call is refused, because
   a plausible wrong host is worse than a stopped call. The fidelity audit now checks each override
   was CAPTURED (HIGH if dropped) rather than merely that the document has them.
+  **Known gap:** credentials are stored for the spec's main host only, so an authenticated call to one
+  of the other hosts is stopped for a missing credential, in both the UI and the REPL.
+- **Form text is not wire format.** Streamlit inputs hold strings, so a list default rendered with
+  `str()` was sent as `fields=['id', 'type']`. `ui_service.param_input_text()` renders defaults the way
+  they are sent (`id,type`, `false`), and `parse_param_input()` turns query-array text back into a list
+  so `prepare_call` can apply `explode`. **Known gap:** the REPL's `run_grounded_call` sends typed text
+  as is, so it cannot repeat a parameter for `explode: true`.
 - **A prose fallback that fires everywhere will eventually match nothing-in-particular.**
   `_doc_scopes` only runs when `security[]` yields nothing — on Calendly that is every endpoint and
   the prose is real. On Box no operation declares `security` at all, so the fallback ran against all
@@ -271,17 +290,19 @@ when configured and to local Ollama otherwise; embeddings are always local.
   nothing required); `_op_security` returns scopes *and* scheme names, so a spec that names
   `{oauth2: []}` can still answer "oauth2 authenticates this" instead of "no auth documented".
   Collapsing either pair produces an answer that is wrong in a way that reads as authoritative.
-- **An empty structured field does not mean undocumented — check the prose.** Calendly's `security[]`
-  is a bare `{oauth2: []}`, yet all 56 endpoints state their scope inside the operation
+- **An empty structured field does not mean undocumented — check the prose.** Calendly's
+  `security[]` is a bare `{oauth2: []}`, yet all 61 endpoints state their scope inside the operation
   `description`: `> #### Required scopes: \`availability:read\``. `_doc_scopes` regexes that out
   (also matching Zoom's `**Scope:** \`...\`` form) and `_op_security` uses it **only as a fallback**
   when `security[]` yields nothing — so a spec that declares scopes properly is never polluted by a
   loose match on the word "scope". Same root cause: `description` was being dropped whenever
-  `summary` existed, so per-endpoint constraints ("date range can be no greater than 1 week",
-  "does not support keyset pagination") were invisible. They're kept as `notes` and shown in
-  single-endpoint (`param_detail=True`) listings only, to keep them out of the RAG index.
+  `summary` existed, so per-endpoint constraints ("date range can be no greater than 1 week", "does
+  not support keyset pagination") were invisible. They're kept as `notes`, shown in full for a
+  single endpoint (`param_detail=True`) and cut to 260 characters in UI discovery
+  (`include_notes=True`). They are not embedded in the RAG index.
 - **Intent routing keeps decisions out of the weak model.** The 7B is unreliable at choosing tools
-  and at grounding discipline, so the REPL decides per turn instead of trusting it:
+  and at grounding discipline, so Python decides per turn instead of trusting it. The REPL and
+  `ui_service.answer_question()` share most routes:
   - **list/page** (`_listing_request`) -> deterministic slice of the spec ("show me the next 10
     endpoints"), tracked by a `list_cursor`. Kept narrow so a discovery ask ("show me the endpoint
     that creates a meeting") does NOT match and still reaches RAG.
@@ -291,36 +312,46 @@ when configured and to local Ollama otherwise; embeddings are always local.
   - **example/payload** (`EXAMPLE_INTENT`) -> synthesize a grounded request/response example from the
     endpoint's stored schema. Honors **direction**: "payload"/"send" -> request body only,
     "response"/"returns" -> response only.
-  - **discovery** (`SEARCH_INTENT`, "which endpoint lets me…") -> **RAG**: `nomic-embed-text`
+  - **discovery** ("which endpoint lets me…"; the REPL gates it on `QUESTION_SIGNALS`, the UI uses it
+    for anything no earlier route claims) -> **RAG**: `nomic-embed-text`
     embeddings of every endpoint (lazy-built on first search via `ensure_endpoint_index`, ~47s once
     per spec, in-memory cosine, no vector DB), retrieve top-k, bare `llm` phrases from ONLY those.
     There's no relevance threshold — an off-topic ask still returns the k nearest, and the prompt
     tells the model to say plainly when none fit (so "create an invoice" vs Zoom -> "no such
     endpoint"). Degrades to keyword search if the embed model is missing.
-  - **test/call** -> the real tool-agent (`make_api_call`) — that genuinely needs a live request.
-  Two routing invariants make this reliable:
+  - **test/call** -> a real request built from the spec and the user's values, never the model's.
+    The REPL uses `run_grounded_call` (prompts for each input, then asks `y/N`); the UI adds an
+    inline call builder with prepare, preview and confirm. In the REPL, a test ask with no endpoint
+    named or in focus goes to the tool-agent (`make_api_call`), which does **not** ask for
+    confirmation before sending.
+  - **UI only:** a multi-step ask ("create X, then Y") -> `workflow-brief`, which lists the documented
+    operations without the LLM and refuses to claim an order; a question about a failed call ->
+    `api-error-follow-up`, answered from the masked request, the response and the endpoint's schema.
+  Three routing rules make this reliable:
   - **Method-aware matching.** `_query_methods` maps an explicit token (`patch`) or a CRUD verb
     (`update`->PATCH/PUT, `create`->POST, `delete`->DELETE) to method(s); `_find_endpoints` uses it to
     disambiguate endpoints sharing a path and to break tied segment scores (REST puts the verb in the
     method, not the path). A specificity tiebreak favors the more general path on ties.
   - **`named` is exact-only** (`_named_endpoint`) — true ONLY when the user typed a real path, never a
     fuzzy keyword hit. A fuzzy hit must not masquerade as "user named this endpoint" and pre-empt RAG.
-  - **Follow-ups** (`_is_followup`) resolve to `last_endpoint` (the endpoint the previous turn settled
-    on) when the message names no path. Three ways to qualify: an explicit back-reference ("the response
-    schema of **this endpoint**"); a short subjectless **attribute** question ("what scope is
-    needed") — gated on an attribute noun from `ENDPOINT_ATTRS`, because a tersely typed *new* search
-    ("cancel an event") carries none and must still reach RAG; or a **nested-field** ask ("what's
-    inside `collection`") — a `NESTING_PHRASES` word **plus** a whole-token match against
-    `_schema_field_names(focus)`. Both halves are required there: field names are ordinary words
-    (`user`, `email`, `status`), so matching the name alone would hijack "which endpoint returns a
-    user email" away from discovery. `FRESH_SEARCH` phrasings override all three.
-  This routing is a *reliability substitute* for a weak local model; with a frontier model you'd
-  delete most of it and just give the agent a `search_endpoints` tool.
+  - **Follow-ups** (`_is_followup`) resolve to `last_endpoint` (the endpoint the previous turn
+    settled on) when the message names no path. Three ways to qualify: an explicit back-reference
+    ("the response schema of **this endpoint**"); a short subjectless **attribute** question ("what
+    scope is needed") — gated on an attribute noun from `ENDPOINT_ATTRS`, because a tersely typed
+    *new* search ("cancel an event") carries none and must still reach RAG; or a **nested-field**
+    ask ("what's inside `collection`") — a `NESTING_PHRASES` word **plus** a whole-token match
+    against `_schema_field_names(focus)`. Both halves are required there: field names are ordinary
+    words (`user`, `email`, `status`), so matching the name alone would hijack "which endpoint
+    returns a user email" away from discovery. `FRESH_SEARCH` phrasings override all three. This
+    routing began as a *reliability substitute* for a weak local model. With a frontier model you
+    could delete most of it and give the agent a `search_endpoints` tool. It stays because the
+    fallback is still that 7B.
 
 ## Session continuity
 **At the start of a session:** if a `./sessions/` folder exists, read the most recent file in it
 to see where the last session left off before starting new work. Files are named by date-time.
-(The SessionStart hook also auto-injects the newest one.)
+(The SessionStart hook also auto-injects the newest one, cut to its first 6,000 characters, so open
+the file itself for the full next steps.)
 
 **At the end of a session:** when the user says **"wrap up and save the summary"**, write a new
 file `./sessions/session_<YYYY-MM-DD_HHmmss>.md` yourself (use the Write tool). Cover: what we

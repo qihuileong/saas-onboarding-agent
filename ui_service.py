@@ -523,6 +523,45 @@ def _workflow_candidate_brief(candidates: list[A.Endpoint]) -> str:
     return "\n".join(lines)
 
 
+def param_input_text(value: Any) -> str:
+    """Render a documented default/example as editable text, in wire form rather than Python repr.
+
+    `str(["id", "type"])` is a string that looks like data, so it was sent verbatim.
+    `parse_param_input` is the inverse for query arrays.
+    """
+    if value is None:
+        return ""
+    if isinstance(value, bool):
+        return "true" if value else "false"
+    if isinstance(value, (list, tuple)):
+        items = [param_input_text(item) for item in value]
+        if any("," in item for item in items):
+            return json.dumps(items, ensure_ascii=False)
+        return ",".join(items)
+    return str(value)
+
+
+def parse_param_input(param: dict[str, Any], text: str) -> Any:
+    """Split a query array's text into a list so `prepare_call` can apply its documented style.
+
+    Items are comma-separated; a JSON array is also accepted, for items that contain commas.
+    Everything else, including blank text, is returned unchanged.
+    """
+    if param.get("in") != "query" or not str(param.get("type") or "").startswith("array"):
+        return text
+    items: list[Any] | None = None
+    if text.strip().startswith("["):
+        try:
+            items = json.loads(text)
+        except json.JSONDecodeError:
+            pass  # not JSON after all; treat it as ordinary comma-separated text
+    if items is None:
+        items = text.split(",")
+    values = [param_input_text(item).strip() for item in items]
+    # "" (not []) when nothing was entered, so required-parameter validation still fires.
+    return [value for value in values if value] or ""
+
+
 def prepare_call(
     endpoint: A.Endpoint,
     base_url: str,

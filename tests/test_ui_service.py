@@ -559,6 +559,40 @@ check(
     and "api_key=%7B%7BTOKEN%7D%7D" in query_call.url,
     "an explode=false query array is comma-serialized beside the query API key",
 )
+# Text as the form holds it: a list default must survive list -> text -> list -> query string.
+query_params = {p["name"]: p for p in A.endpoint_params("GET", "/query-key")}
+form_values = {
+    name: UI.parse_param_input(param, UI.param_input_text(
+        param["default"] if param["default"] is not None else param["example"]
+    ))
+    for name, param in query_params.items()
+}
+form_call = UI.prepare_call(
+    query_key,
+    variant_spec.base_url,
+    query_values=form_values,
+    auth_scheme="QueryKey",
+)
+check("tags=red%2Cblue&" in form_call.url, "a prefilled explode=false array is comma-joined")
+check("ids=1&ids=2&" in form_call.url, "a prefilled explode=true array repeats the parameter")
+check("archived=false&" in form_call.url, "a boolean default is sent as `false`, not `False`")
+check(
+    UI.parse_param_input(query_params["ids"], " 1, 2 ,") == ["1", "2"],
+    "typed array values are trimmed and empty items dropped",
+)
+check(
+    UI.parse_param_input(query_params["ids"], " , ") == "",
+    "an array with no real items still counts as missing",
+)
+check(
+    UI.parse_param_input(query_params["ids"], UI.param_input_text(["Doe, Jo", "x"]))
+    == ["Doe, Jo", "x"],
+    "array items containing commas round-trip",
+)
+check(
+    UI.parse_param_input({"in": "query", "type": "string"}, "a,b") == "a,b",
+    "a comma in a non-array parameter is left alone",
+)
 check(
     "api_key=<credential>" in query_call.preview()
     and "{{TOKEN}}" not in query_call.preview(),

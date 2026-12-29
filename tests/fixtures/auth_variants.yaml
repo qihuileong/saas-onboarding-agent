@@ -55,6 +55,23 @@ paths:
             type: array
             items:
               type: string
+            example: [red, blue]
+        - name: ids
+          in: query
+          required: false
+          style: form
+          explode: true
+          schema:
+            type: array
+            items:
+              type: integer
+            example: [1, 2]
+        - name: archived
+          in: query
+          required: false
+          schema:
+            type: boolean
+            default: false
       responses:
         "200":
           description: OK
