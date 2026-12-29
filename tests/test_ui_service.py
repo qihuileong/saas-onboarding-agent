@@ -135,7 +135,7 @@ check(
     "'run this: METHOD /path' routes directly to the populated call builder",
 )
 check(
-    "documented inputs prepopulated" in named_run.text,
+    "grey text is only a sample and is not sent" in named_run.text,
     "the call handoff tells the user that the form is already populated",
 )
 
@@ -573,8 +573,8 @@ form_call = UI.prepare_call(
     query_values=form_values,
     auth_scheme="QueryKey",
 )
-check("tags=red%2Cblue&" in form_call.url, "a prefilled explode=false array is comma-joined")
-check("ids=1&ids=2&" in form_call.url, "a prefilled explode=true array repeats the parameter")
+check("tags=red%2Cblue&" in form_call.url, "an explode=false array typed as text is comma-joined")
+check("ids=1&ids=2&" in form_call.url, "an explode=true array typed as text repeats the parameter")
 check("archived=false&" in form_call.url, "a boolean default is sent as `false`, not `False`")
 check(
     UI.parse_param_input(query_params["ids"], " 1, 2 ,") == ["1", "2"],

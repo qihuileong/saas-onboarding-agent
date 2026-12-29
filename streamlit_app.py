@@ -441,7 +441,7 @@ def _render_chat(spec: A.ApiSpec) -> None:
     st.info(
         "Want to make a real request? Use an exact command such as "
         "`run this: POST /one_off_event_types` or `call GET /users/me`. "
-        "I’ll add an expandable request here with the documented inputs prepopulated."
+        "I’ll add an expandable request here with a field for each documented input."
     )
     st.warning(
         "Never paste a password, API key, or access token into chat. "
@@ -891,13 +891,14 @@ def _render_call_builder(
                 hint += f" Expected format: {param_format}."
             if location == "query" and str(param.get("type") or "").startswith("array"):
                 hint += " Separate multiple values with commas."
-            default_value = param.get("default")
-            if default_value is None:
-                default_value = param.get("example")
+            # Only a documented default is a real value. A sample ("marker", "client_id") is shown as
+            # a hint: prefilled, it was sent as if the user had chosen it.
+            sample = UI.param_input_text(param.get("example"))
             value = st.text_input(
                 f"{param['name']} · {location} · {required}"
                 + (f" · {param_format}" if param_format else ""),
-                value=UI.param_input_text(default_value),
+                value=UI.param_input_text(param.get("default")),
+                placeholder=f"e.g. {sample}" if sample else None,
                 help=hint,
                 key=_call_key(
                     namespace,

@@ -36,7 +36,7 @@ by default and falls back to a local Ollama model; retrieval embeddings are alwa
   sidebar credential manager is the single edit/replace/clear surface; Chat and API Call only check
   that shared store and direct the user there when the required scheme is missing. Explicit call
   commands in Chat add a namespaced, expandable request composer beneath the relevant assistant
-  message and prepopulate its documented inputs. Chat never switches tabs for these calls. Calls
+  message with a field for each documented input. Chat never switches tabs for these calls. Calls
   selected from Chat append their results beneath the composer. Failed responses in that linked flow
   are reviewed against the selected endpoint's schema and masked request, and the active chat model
   drafts a corrected next request; the user must still prepare, inspect, and explicitly send it.
@@ -274,7 +274,9 @@ at startup: if DeepSeek fails later in a session, that turn errors rather than f
 - **Form text is not wire format.** Streamlit inputs hold strings, so a list default rendered with
   `str()` was sent as `fields=['id', 'type']`. `ui_service.param_input_text()` renders defaults the way
   they are sent (`id,type`, `false`), and `parse_param_input()` turns query-array text back into a list
-  so `prepare_call` can apply `explode`. **Known gap:** the REPL's `run_grounded_call` sends typed text
+  so `prepare_call` can apply `explode`. Only documented **defaults** are prefilled; samples
+  (`example`) are placeholder hints, because a prefilled sample is sent as if the user chose it. JSON
+  body starters still contain sample values for required fields. **Known gap:** the REPL's `run_grounded_call` sends typed text
   as is, so it cannot repeat a parameter for `explode: true`.
 - **A prose fallback that fires everywhere will eventually match nothing-in-particular.**
   `_doc_scopes` only runs when `security[]` yields nothing — on Calendly that is every endpoint and
