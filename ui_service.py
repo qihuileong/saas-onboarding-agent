@@ -315,7 +315,8 @@ def answer_question(
         else:
             answer = (
                 f"I added an inline API request for `{target.method} {target.path}` with its "
-                "documented inputs prepopulated. Expand it below, replace any placeholder values, "
+                "documented inputs. Expand it below and fill in what you need: grey text is only a "
+                "sample and is not sent, but replace any sample values in a JSON body. Then "
                 "prepare the request, inspect the credential-safe preview, and explicitly confirm "
                 "before anything is sent."
             )

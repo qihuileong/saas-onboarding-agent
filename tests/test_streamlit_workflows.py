@@ -415,7 +415,7 @@ check(
     prefilled.session_state["call_origin"] == "manual"
     and prefilled.session_state["pending_call"] is None
     and any(
-        "documented inputs prepopulated" in message["content"]
+        "is not sent" in message["content"]
         for message in prefilled.session_state["messages"]
         if message["role"] == "assistant"
     ),
@@ -760,14 +760,43 @@ check(
     "confirmation alone enables a public request",
 )
 
+required_input = fresh_onboarded_app()
+choose_endpoint(required_input, "GET /event_types/{uuid}")
+prepare(required_input)
+check(
+    required_input.session_state["pending_call"] is None
+    and any("`uuid` is required" in error.value for error in required_input.error),
+    "an empty required field stops preparation instead of using a sample",
+)
+
 choose_endpoint(auth_variants, "GET /query-key")
+prepare(auth_variants)
+untouched_call = auth_variants.session_state["pending_call"]
+check(
+    untouched_call is not None
+    and "tags=" not in untouched_call.url
+    and "ids=" not in untouched_call.url,
+    "sample values the user never entered are not sent",
+)
+check(
+    "archived=false&" in untouched_call.url,
+    "a documented default is still filled in and sent",
+)
+tags_input = next(item for item in auth_variants.text_input if item.label.startswith("tags ·"))
+ids_input = next(item for item in auth_variants.text_input if item.label.startswith("ids ·"))
+check(
+    tags_input.value == "" and tags_input.placeholder == "e.g. red,blue",
+    "a sample value is shown as a hint in an empty field",
+)
+tags_input.input("red,blue")
+ids_input.input("1,2")
 prepare(auth_variants)
 array_call = auth_variants.session_state["pending_call"]
 check(
     array_call is not None
     and "tags=red%2Cblue&" in array_call.url
     and "ids=1&ids=2&" in array_call.url,
-    "prefilled array parameters reach the request in their documented wire form",
+    "typed array parameters reach the request in their documented wire form",
 )
 
 choose_endpoint(auth_variants, "GET /unsupported")
