@@ -1,5 +1,5 @@
 from langchain_core.tools import tool
-from langchain_ollama import ChatOllama, OllamaEmbeddings
+import provider
 import math
 from langgraph.prebuilt import create_react_agent   
 from scraper import fetch_text
@@ -13,10 +13,13 @@ import os
 import json
 import yaml
 import textwrap
+from typing import Callable
 from pydantic import BaseModel, Field
 from collections import Counter
 from scraper import crawl
 from urllib.parse import urlparse, urljoin, urlunparse
+
+API_VERSION = 4
 
 SECRETS: dict[str, str] = {}   # host -> token. Never enters `messages`, so the model never sees it.
 DOC_CORPUS: list[str] = []           # all doc text fetched so far (grounding evidence)
@@ -76,12 +79,15 @@ def fetch_url(url: str) -> str:
     return f"{_truncate(text, 4000, 'page text')}\n\n--- LINKS ON THIS PAGE ---\n{link_block}"
 
 def _do_http_call(url: str, method: str = "GET", headers: dict | None = None,
-                  body: dict | None = None, check_grounding: bool = True) -> str:
+                  body: dict | None = None, check_grounding: bool = True,
+                  response_limit: int | None = 500) -> str:
     """Shared real-HTTP execution: grounding guard + token substitution + request. Used by the
     make_api_call tool AND the deterministic grounded-call flow (run_grounded_call). Secrets are
     substituted HERE, at HTTP time, so the real token never lives in headers the caller handled.
     `check_grounding` is skipped by run_grounded_call, whose path comes straight from the parsed
-    spec (inherently grounded) and whose only variable segments are USER-supplied param values."""
+    spec (inherently grounded) and whose only variable segments are USER-supplied param values.
+    Tool/CLI callers keep the small default body limit for model context; the browser UI passes
+    ``None`` because its response is rendered locally and never enters the model prompt."""
     if check_grounding:
         # Grounding guard (B): refuse paths whose documented segments we haven't actually read.
         corpus = " ".join(DOC_CORPUS).lower()
@@ -124,7 +130,12 @@ def _do_http_call(url: str, method: str = "GET", headers: dict | None = None,
                                     json=body if body is not None else None, timeout=15)
     except requests.RequestException as e:
         return f"Request failed: {e}"
-    return f"Status: {response.status_code}\nBody: {_truncate(response.text, 500, 'response body')}"
+    response_body = (
+        response.text
+        if response_limit is None
+        else _truncate(response.text, response_limit, "response body")
+    )
+    return f"Status: {response.status_code}\nBody: {response_body}"
 
 @tool
 def make_api_call(url: str, method: str = "GET", headers: dict | None = None,
@@ -169,16 +180,23 @@ SYSTEM = """You are an API onboarding assistant.
   - "Test", "call", or "hit" an endpoint means use make_api_call (a real HTTP request).
   Use fetch_url ONLY for reading documentation pages, never to test an API endpoint."""
 
-llm = ChatOllama(model="qwen2.5:7b", temperature=0, num_ctx=8192)
+# Backend is chosen by `provider`: DeepSeek when configured, local Ollama otherwise.
+# `num_ctx` is Ollama-only and ignored by DeepSeek (1M context).
+llm = provider.chat_model(temperature=0, num_ctx=8192)
 extractor = llm.with_structured_output(ApiSpec)
 
 # --- RAG index for endpoint discovery ------------------------------------------------------------
-# A full 184-endpoint spec can't fit the model's context, so discovery questions ("which endpoint
-# lets me create a meeting") are answered by RETRIEVAL: embed every endpoint once at onboard time,
-# then embed the query and hand only the top-k nearest endpoints to the LLM. The model never sees
-# the whole list — Python does the search, the model just phrases the grounded answer. 184 vectors
-# is tiny, so a plain in-memory cosine scan beats it; no vector DB needed.
-embedder = OllamaEmbeddings(model="nomic-embed-text")
+# Discovery questions ("which endpoint lets me create a meeting") are answered by RETRIEVAL: embed
+# every endpoint once at onboard time, then embed the query and hand only the top-k nearest to the
+# LLM. The model never sees the whole list — Python does the search, the model just phrases the
+# grounded answer. In-memory cosine, no vector DB.
+#
+# This began as a workaround for 8192 tokens of context, and DeepSeek's 1M would now fit the whole
+# 61-endpoint Calendly spec (~28k tokens at full detail) in a single prompt. It stays anyway, because
+# retrieval is what makes prompt cost a function of k rather than of SPEC SIZE: a 1000-endpoint API
+# costs the same per turn as a 60-endpoint one. Sending everything would scale input tokens — and
+# needle-in-a-haystack risk — linearly with the API. Retrieval is the part that scales.
+embedder = provider.embeddings()   # always local: DeepSeek has no embedding endpoint
 ENDPOINT_INDEX: list[Endpoint] = []          # endpoints in the current spec, parallel to ENDPOINT_VECS
 ENDPOINT_VECS: list[list[float]] = []        # their embedding vectors
 _INDEXED_FOR: ApiSpec | None = None          # which spec the current index was built for (lazy build)
@@ -229,11 +247,26 @@ def search_endpoints_semantic(query: str, k: int = 5) -> list[Endpoint]:
     return [e for _, e in ranked[:k]]
 
 _CLAUSE_SPLIT = re.compile(r"\b(?:then|and then|and|after that|afterwards|next|followed by)\b|[,;]", re.I)
+_QUERY_ALIASES = {
+    # Calendly and several other scheduling APIs call a human attendee an "invitee". Without this
+    # deterministic bridge, keyword fallback ranks event-type endpoints for "add attendees" and
+    # misses the endpoint that actually creates the booking.
+    "attendee": ("invitee",),
+    "attendees": ("invitee", "invitees", "guests"),
+    "guest": ("invitee",),
+    "guests": ("invitee", "invitees"),
+}
+
+def _expand_query_aliases(query: str) -> str:
+    words = set(re.findall(r"[a-z_]+", query.lower()))
+    additions = [alias for word in words for alias in _QUERY_ALIASES.get(word, ())]
+    return query + (" " + " ".join(additions) if additions else "")
 
 def search_endpoints(query: str, k: int = 8) -> list[Endpoint]:
     """Discovery retrieval. Splits a multi-intent query ('create a meeting THEN download the
     recording') into clauses and unions each clause's top matches — a compound query's single
     embedding is diluted and neither intent ranks. Single-intent queries pass straight through."""
+    query = _expand_query_aliases(query)
     clauses = [c.strip() for c in _CLAUSE_SPLIT.split(query) if len(c.strip()) >= 8]
     if len(clauses) <= 1:
         return search_endpoints_semantic(query, k)
@@ -266,7 +299,34 @@ agent = create_react_agent(
     prompt=SYSTEM,
 )
 
-def _chunks(text, size=7000, overlap=1500):
+
+def _bind_llm() -> None:
+    """Rebuild every LLM-derived global. `provider.probe()` can downgrade DeepSeek -> Ollama
+    AFTER these were built, and a stale `agent`/`extractor` would keep calling the dead backend."""
+    global llm, extractor, agent
+    _apply_context_profile()   # an 8k fallback must not inherit DeepSeek-sized budgets
+    llm = provider.chat_model(temperature=0, num_ctx=8192)
+    extractor = llm.with_structured_output(ApiSpec)
+    agent = create_react_agent(
+        llm, tools=[fetch_url, make_api_call, authorize],
+        checkpointer=checkpointer, prompt=SYSTEM,
+    )
+
+
+def verify_provider() -> dict:
+    """Confirm the backend actually answers, rebinding if it fell back. Entry points call
+    this; network-free tests must not. Returns provider.PROVIDER_STATUS."""
+    was = provider.PROVIDER_STATUS["active"]
+    status = provider.probe()
+    if status["active"] != was:
+        _bind_llm()
+    return status
+
+def _chunks(text, size=None, overlap=None):
+    # Sized to the active backend: bigger chunks on DeepSeek mean fewer extraction calls and fewer
+    # endpoints split across a boundary. Read at call time so a downgrade tightens them.
+    size = _PROFILE["chunk"] if size is None else size
+    overlap = _PROFILE["chunk_overlap"] if overlap is None else overlap
     i = 0
     while i < len(text):
         yield text[i:i + size]
@@ -489,6 +549,7 @@ def _params_list(raw) -> list[dict]:
             "name": p.get("name", ""),
             "in": p.get("in", ""),
             "type": t,
+            "format": sch.get("format") or p.get("format") or "",
             "required": bool(p.get("required", False)),
             "default": sch.get("default", p.get("default")),
             "enum": sch.get("enum") or p.get("enum"),
@@ -507,6 +568,18 @@ def _params_list(raw) -> list[dict]:
             "style": p.get("style", "form") if t.startswith("array") else None,
         })
     return out
+
+
+def parameter_format(param: dict) -> str:
+    """Return a parameter's documented format, including a safe legacy-snapshot fallback."""
+    documented = param.get("format") or ""
+    if documented:
+        return documented
+    # Older Streamlit schema snapshots predate the explicit `format` field but retain descriptions
+    # such as "the user's URI". Preserve the same validation without forcing a new onboarding run.
+    if re.search(r"\bURI\b", param.get("desc") or "", re.I):
+        return "uri"
+    return ""
 
 def _parse_security_schemes(spec: dict) -> dict[str, dict]:
     """securitySchemes (OpenAPI 3) / securityDefinitions (Swagger 2) -> how to actually SEND the
@@ -537,23 +610,103 @@ def _parse_security_schemes(spec: dict) -> dict[str, dict]:
         }
     return out
 
+def credential_options(scheme_names: list[str]) -> list[dict]:
+    """Describe each documented authentication alternative without guessing.
+
+    The returned placement is directly usable by request builders. Unsupported schemes remain in
+    the result with ``supported=False`` so the UI can explain why it refuses to send.
+    """
+    options = []
+    for name in scheme_names:
+        scheme = AUTH_SCHEMES.get(name) or {}
+        auth_type = scheme.get("type", "")
+        http_scheme = scheme.get("scheme", "")
+        where = scheme.get("in", "")
+        param = scheme.get("param", "")
+        lowered_name = name.lower()
+        option = {
+            "name": name,
+            "supported": True,
+            "kind": "",
+            "parameter": "",
+            "template": "",
+            "label": name,
+            "input_label": "API credential",
+            "help": "",
+            "token_url": scheme.get("token_url", ""),
+            "authorization_url": scheme.get("authorization_url", ""),
+        }
+        if auth_type == "apiKey" and where in ("header", "query", "cookie") and param:
+            option.update(
+                kind=where,
+                parameter=param,
+                template="{{TOKEN}}",
+                label=f"API key ({param} in {where})",
+                input_label=f"API key for `{param}`",
+                help=f"The spec sends this value in the `{param}` {where}.",
+            )
+        elif auth_type == "oauth2":
+            option.update(
+                kind="header",
+                parameter="Authorization",
+                template="Bearer {{TOKEN}}",
+                label="OAuth 2.0 access token",
+                input_label="OAuth 2.0 access token",
+                help="Paste an issued access token, not a client secret or authorization code.",
+            )
+        elif auth_type == "openIdConnect":
+            option.update(
+                kind="header",
+                parameter="Authorization",
+                template="Bearer {{TOKEN}}",
+                label="OpenID Connect access token",
+                input_label="OpenID Connect access token",
+                help="Paste an issued bearer access token.",
+            )
+        elif auth_type == "http" and http_scheme == "bearer":
+            is_pat = "personal" in lowered_name and "token" in lowered_name
+            option.update(
+                kind="header",
+                parameter="Authorization",
+                template="Bearer {{TOKEN}}",
+                label="Personal access token" if is_pat else "Bearer access token",
+                input_label="Personal access token (PAT)" if is_pat else "Bearer access token",
+                help="The value is sent in the Authorization header as a Bearer token.",
+            )
+        elif auth_type == "http" and http_scheme == "basic":
+            option.update(
+                kind="header",
+                parameter="Authorization",
+                template="Basic {{TOKEN}}",
+                label="HTTP Basic credential",
+                input_label="HTTP Basic credential",
+                help="Paste the Base64-encoded `username:password` value.",
+            )
+        else:
+            detail = f"{auth_type or 'unknown'}"
+            if http_scheme:
+                detail += f"/{http_scheme}"
+            option.update(
+                supported=False,
+                label=f"{name} (unsupported: {detail})",
+                help="This authentication scheme cannot be safely constructed by the call builder.",
+            )
+        options.append(option)
+    return options
+
+
 def _credential_placement(scheme_names: list[str]) -> tuple[str, str, str]:
-    """Where a credential goes for the first usable scheme: (kind, name, template).
-      ("header", "Authorization", "Bearer {{TOKEN}}")   bearer / oauth2
-      ("header", "api_key",       "{{TOKEN}}")          apiKey in header
-      ("query",  "api_key",       "{{TOKEN}}")          apiKey in query
-    Defaults to bearer when the spec documents nothing - that's the common case, but it is a GUESS
-    and callers say so, rather than presenting it as what the spec requires."""
-    for n in scheme_names:
-        s = AUTH_SCHEMES.get(n) or {}
-        t, where, pname = s.get("type"), s.get("in"), s.get("param")
-        if t == "apiKey" and where in ("header", "query") and pname:
-            return where, pname, "{{TOKEN}}"
-        if t == "http" and s.get("scheme") == "basic":
-            return "header", "Authorization", "Basic {{TOKEN}}"
-        if t in ("oauth2", "http") or s.get("scheme") == "bearer":
-            return "header", "Authorization", "Bearer {{TOKEN}}"
-    return "header", "Authorization", "Bearer {{TOKEN}}"
+    """Return the first supported documented placement; never invent a fallback."""
+    option = next(
+        (item for item in credential_options(scheme_names) if item["supported"]),
+        None,
+    )
+    if option is None:
+        named = ", ".join(scheme_names) or "none"
+        raise ValueError(
+            f"No supported credential placement is documented (schemes: {named})."
+        )
+    return option["kind"], option["parameter"], option["template"]
 
 def auth_instructions(method: str, path: str) -> str:
     """One line telling the user exactly how to authenticate THIS endpoint, and where to get the
@@ -561,13 +714,18 @@ def auth_instructions(method: str, path: str) -> str:
     names = endpoint_auth_schemes(method, path)
     if not names:
         return ""
-    kind, pname, template = _credential_placement(names)
-    shown = template.replace("{{TOKEN}}", "<token>")
-    where = f"{kind} `{pname}: {shown}`" if kind == "header" else f"query parameter `{pname}=<token>`"
-    urls = [ (AUTH_SCHEMES.get(n) or {}).get("token_url") for n in names ]
-    urls = [u for u in urls if u]
-    tail = f" Get a token from {urls[0]}." if urls else ""
-    return f"send the credential as {where} (scheme: {' or '.join(names)})." + tail
+    rendered = []
+    for option in credential_options(names):
+        if not option["supported"]:
+            rendered.append(option["label"])
+            continue
+        shown = option["template"].replace("{{TOKEN}}", "<credential>")
+        if option["kind"] == "header":
+            placement = f"header `{option['parameter']}: {shown}`"
+        else:
+            placement = f"{option['kind']} `{option['parameter']}=<credential>`"
+        rendered.append(f"{option['label']} via {placement}")
+    return "Accepted authentication: " + "; or ".join(rendered) + "."
 
 def _doc_scopes(text: str) -> list[str]:
     """Scopes a spec documents in PROSE instead of in `security[]`. Calendly writes
@@ -578,11 +736,19 @@ def _doc_scopes(text: str) -> list[str]:
     is what keeps a loose match on the generic word "scope" from polluting a spec that declares
     its scopes properly."""
     out: list[str] = []
-    for m in re.finditer(r"(?:required\s+)?scopes?\s*:?\*{0,2}\s*((?:\s*`[^`]+`[,/&+]?\s*)+)",
+    # The COLON is mandatory. Without it, prose that merely uses the word inside a code span
+    # ("retrieves a template by its `scope` and `templateKey` values") matches: the regex sees
+    # "scope", then the CLOSING backtick of `scope` pairs with the OPENING backtick of
+    # `templateKey`, capturing " and " as a scope. Box produced exactly that -> scopes: ['and'].
+    # Both real forms carry the colon: Calendly "Required scopes: `x`", Zoom "**Scope:** `x`".
+    for m in re.finditer(r"(?:required\s+)?scopes?\**\s*:\s*\**\s*((?:\s*`[^`]+`[,/&+]?\s*)+)",
                          text or "", re.I):
         for s in re.findall(r"`([^`]+)`", m.group(1)):
             s = s.strip()
-            if s and s not in out:
+            # A scope is a TOKEN (`availability:read`, `root_readwrite`, `meeting:write:admin`),
+            # never a phrase. Whitespace means we captured prose, not an identifier — Box's
+            # "manage enterprise properties" reached here that way.
+            if s and " " not in s and s not in out:
                 out.append(s)
     return out
 
@@ -610,6 +776,76 @@ def _op_security(op: dict, root_security=None) -> tuple[list[str], list[str]]:
     if not scopes:   # fall back to prose only when the structured field gave us nothing
         scopes = _doc_scopes(op.get("description") or "")
     return scopes, schemes
+
+
+def _server_url(servers, spec_source: str = "") -> tuple[str, str]:
+    """Resolve an OpenAPI `servers[]` entry to an absolute URL.
+
+    Returns (url, unresolved_template). A spec may override the server PER OPERATION, and ignoring
+    that builds a confident, wrong URL: Box serves uploads from `upload.box.com/api/2.0` and OAuth
+    from `account.box.com/api/oauth2` while its top-level server is `api.box.com/2.0`, so
+    `POST /files/content` sent to the top-level host 404s for a reason nothing in the request shows.
+
+    Server URLs may be templated (`https://{box-upload-server}/api/2.0`). OpenAPI requires a
+    `default` for every server variable, so the template is normally resolvable statically. When one
+    is NOT resolvable we return it as `unresolved_template` rather than guessing a host - the caller
+    refuses the call, because a plausible wrong host is worse than a stopped one."""
+    if not servers or not isinstance(servers, list):
+        return "", ""
+    entry = servers[0] if isinstance(servers[0], dict) else {}
+    url = (entry.get("url") or "").strip()
+    if not url:
+        return "", ""
+    variables = entry.get("variables") or {}
+    for name in re.findall(r"{([^}]+)}", url):
+        default = (variables.get(name) or {}).get("default")
+        if default is None:
+            return "", url          # unresolvable without a runtime value
+        url = url.replace("{" + name + "}", str(default))
+    # A relative server ("/api/v3") only means something against the spec's own URL.
+    if not url.startswith("http") and spec_source.startswith(("http://", "https://")):
+        url = urljoin(spec_source, url)
+    return url, ""
+
+
+def endpoint_base_url(method: str, path: str, default: str = "") -> str:
+    """The base URL for ONE endpoint: its per-operation server override, else the spec's own.
+    Raises when the operation's server is templated and could not be resolved."""
+    info = ENDPOINT_SCHEMAS.get((method.upper(), path)) or {}
+    if info.get("server_template"):
+        raise ValueError(
+            f"{method.upper()} {path} is served from {info['server_template']}, whose server "
+            f"variable has no documented default. The host cannot be determined from the spec, "
+            f"so this call is refused rather than sent to a guessed host."
+        )
+    return info.get("server") or default
+
+
+def _parameter_any_of_groups(description: str, params: list[dict]) -> list[dict]:
+    """Extract simple prose-only "either X or Y is required" parameter constraints.
+
+    OpenAPI marks each member optional because neither one is individually mandatory, leaving the
+    cross-field rule in operation prose. Keep only names that are real parameters on this operation.
+    """
+    known = {param["name"]: param.get("in", "") for param in params}
+    groups = []
+    pattern = re.compile(
+        r"\bEither\s+[`'\"]?([A-Za-z_][\w.-]*)[`'\"]?\s+or\s+"
+        r"[`'\"]?([A-Za-z_][\w.-]*)[`'\"]?\s+(?:is|are)\s+required\b",
+        re.I,
+    )
+    for match in pattern.finditer(description or ""):
+        names = [match.group(1), match.group(2)]
+        if not all(name in known for name in names):
+            continue
+        locations = {known[name] for name in names}
+        group = {
+            "names": names,
+            "in": locations.pop() if len(locations) == 1 else "",
+        }
+        if group not in groups:
+            groups.append(group)
+    return groups
 
 def _example_from_schema(schema: dict, _depth: int = 0) -> object:
     """Synthesize a grounded example value from a JSON Schema, preferring the spec's own per-field
@@ -646,8 +882,12 @@ def _example_from_schema(schema: dict, _depth: int = 0) -> object:
 # Char budgets for a rendered schema tree. Sized against real specs: across Calendly's 61 endpoints
 # a FULL expansion is 595 chars at the median and 2406 at the worst, so a single-endpoint answer
 # almost never truncates; the per-candidate cap is what keeps a 5-hit discovery listing bounded.
-TREE_BUDGET_SINGLE = 4000    # one endpoint in focus — room for the whole tree
-TREE_BUDGET_MULTI = 900      # per endpoint in a multi-candidate listing
+# Budgets follow the ACTIVE backend (provider.CONTEXT_PROFILES): DeepSeek holds 1M tokens, the
+# Ollama fallback 8192. `_apply_context_profile()` re-reads them after a downgrade, so a fallback
+# tightens the budgets instead of overflowing the local model.
+_PROFILE = provider.context_profile()
+TREE_BUDGET_SINGLE = _PROFILE["tree_single"]   # one endpoint in focus — room for the whole tree
+TREE_BUDGET_MULTI = _PROFILE["tree_multi"]     # per endpoint in a multi-candidate listing
 TREE_MAX_DEPTH = 12          # deepest real nesting seen is 6; this only stops pathological specs
 
 def _schema_tree(schema: dict, budget: int, max_depth: int = TREE_MAX_DEPTH) -> tuple[list[str], dict]:
@@ -751,16 +991,20 @@ def _tree_block(schema: dict, budget: int, what: str) -> str:
         out += (f"\n[note] self-referential schema(s) not re-expanded: {', '.join(meta['cycles'])}")
     return out
 
-# qwen2.5:7b runs at num_ctx=8192 TOKENS, covering prompt + generation. At ~3.5 chars/token this
-# leaves room for a ~5k-token prompt and still ~3k tokens to answer in. Anything past this is
-# silently dropped by the runtime — the model would answer from a prompt whose tail it never saw.
-MODEL_PROMPT_CHARS = 18000
+# The ceiling on an assembled prompt, per backend. On the Ollama fallback this is a hard physical
+# limit: qwen2.5:7b runs at num_ctx=8192 TOKENS covering prompt AND generation, and anything past it
+# is dropped by the runtime — the model answers from a prompt whose tail it never saw. On DeepSeek
+# (1M) it is no longer physical, but it stays as a runaway guard: `_fit_prompt` is a TRUTHFULNESS
+# mechanism (it makes truncation announce itself), not a size hack, so it survives any context size.
+MODEL_PROMPT_CHARS = _PROFILE["prompt_chars"]
 
-def _fit_prompt(prompt: str, limit: int = MODEL_PROMPT_CHARS) -> str:
+def _fit_prompt(prompt: str, limit: int | None = None) -> str:
     """Last line of defence before any llm.invoke: measure the assembled prompt and, if it exceeds
     what the context window can hold, cut it and SAY SO — in the prompt (so the model reports it)
     and on stdout (so the user learns it even if the 7B forgets to mention it). Overflow that isn't
     announced is the worst case: the model answers confidently from a prompt it only half received."""
+    # Read the module value at CALL time, not as a default: a provider downgrade retunes it.
+    limit = MODEL_PROMPT_CHARS if limit is None else limit
     if len(prompt) <= limit:
         return prompt
     print(f"  [!] context limit: the grounded prompt was {len(prompt)} chars, cut to {limit}. "
@@ -771,13 +1015,26 @@ def _fit_prompt(prompt: str, limit: int = MODEL_PROMPT_CHARS) -> str:
             "that the spec data was truncated, and tell the user to consult the API documentation "
             "for the remaining fields.")
 
-def response_tree(method: str, path: str, budget: int = TREE_BUDGET_SINGLE) -> str:
+def _apply_context_profile() -> None:
+    """Re-read the budgets for the active backend. Called after a provider downgrade: budgets sized
+    for DeepSeek's 1M would silently overflow the 8k local model — precisely the unannounced
+    starvation this project exists to prevent."""
+    global _PROFILE, TREE_BUDGET_SINGLE, TREE_BUDGET_MULTI, MODEL_PROMPT_CHARS
+    _PROFILE = provider.context_profile()
+    TREE_BUDGET_SINGLE = _PROFILE["tree_single"]
+    TREE_BUDGET_MULTI = _PROFILE["tree_multi"]
+    MODEL_PROMPT_CHARS = _PROFILE["prompt_chars"]
+
+
+def response_tree(method: str, path: str, budget: int | None = None) -> str:
     """Fully-nested response shape for an endpoint, budget-capped and labeled if cut."""
+    budget = TREE_BUDGET_SINGLE if budget is None else budget
     info = ENDPOINT_SCHEMAS.get((method.upper(), path)) or {}
     return _tree_block(info.get("response") or {}, budget, "response schema")
 
-def request_tree(method: str, path: str, budget: int = TREE_BUDGET_SINGLE) -> str:
+def request_tree(method: str, path: str, budget: int | None = None) -> str:
     """Fully-nested request-body shape for an endpoint, budget-capped and labeled if cut."""
+    budget = TREE_BUDGET_SINGLE if budget is None else budget
     info = ENDPOINT_SCHEMAS.get((method.upper(), path)) or {}
     return _tree_block(info.get("request") or {}, budget, "request schema")
 
@@ -860,12 +1117,12 @@ def _is_followup(user_text: str, focus: "Endpoint | None" = None) -> bool:
     return (len(user_text.split()) <= 12 and "endpoints" not in lower
             and any(a in lower for a in ENDPOINT_ATTRS))
 
-def emit_example(e: Endpoint, query: str) -> None:
-    """Print a grounded request/response example for endpoint `e` from its stored schema, honoring
+def format_example(e: Endpoint, query: str) -> str:
+    """Return a grounded request/response example for endpoint `e` from its stored schema, honoring
     which DIRECTION the query asked about ("payload"/"send" -> request only, "response"/"returns" ->
     response only, otherwise both). If the spec has no schema for the asked direction (e.g. a GET has
     no request body), say so and point at the direction it DOES document. Shared by the named-endpoint
-    example route and the anaphoric follow-up route."""
+    example route and the anaphoric follow-up route, including the Streamlit UI."""
     lower = query.lower()
     ex = endpoint_examples(e.method, e.path)
     params = endpoint_params(e.method, e.path)
@@ -882,30 +1139,39 @@ def emit_example(e: Endpoint, query: str) -> None:
     # "request input" = parameters (query/path) OR a request body; a GET carries params, not a body.
     req_has = ex["request"] is not None or bool(params)
     if (show_req and req_has) or (show_resp and ex["response"] is not None):
-        print("  -> from the onboarded spec's schema (no live call needed):\n")
-        print(f"{e.method} {e.path}")
+        lines = ["From the onboarded spec's schema (no live call needed):", "",
+                 f"{e.method} {e.path}"]
+        if e.description:
+            lines.append(f"Documented purpose: {e.description}")
+        notes = (ENDPOINT_SCHEMAS.get((e.method.upper(), e.path)) or {}).get("notes")
+        if notes:
+            lines.append(f"Documented behavior: {notes}")
         if show_req and params:
-            print("parameters:")
+            lines.append("parameters:")
             for p in params:
-                print(_param_line(p))   # same rendering the grounded prompts see
+                lines.append(_param_line(p))   # same rendering the grounded prompts see
         if show_req and ex["request"] is not None:
-            print("request body (example):")
-            print(_truncate(json.dumps(ex["request"], indent=2), 4000, "example"))
+            lines += ["request body (example):", "```json",
+                      _truncate(json.dumps(ex["request"], indent=2), 4000, "example"), "```"]
         if show_resp and ex["response"] is not None:
-            print("response (example):")
-            print(_truncate(json.dumps(ex["response"], indent=2), 4000, "example"))
-        return
+            lines += ["response (example):", "```json",
+                      _truncate(json.dumps(ex["response"], indent=2), 4000, "example"), "```"]
+        return "\n".join(lines)
     want = ("request input" if show_req and not show_resp
             else "response schema" if show_resp and not show_req else "example/schema")
-    print(f"  -> the spec documents no {want} for {e.method} {e.path}.")
+    lines = [f"The spec documents no {want} for {e.method} {e.path}."]
     other = ("response schema" if ex["response"] is not None
              else "request input" if (ex["request"] is not None or params) else None)
     if other:
-        print(f"     It does document a {other} - ask for that, or say "
-              f"'test {e.method} {e.path}' for a live call.")
+        lines.append(f"It does document a {other}. Ask for that, or open the API Call tab "
+                     "to make a live request.")
     else:
-        print(f"     Want the real thing? Say 'test {e.method} {e.path}' "
-              f"and I'll make a live call to show the actual response.")
+        lines.append("Use the API Call tab if you want to make a live request.")
+    return "\n".join(lines)
+
+def emit_example(e: Endpoint, query: str) -> None:
+    """Terminal renderer for :func:`format_example`."""
+    print(format_example(e, query))
 
 def _object_properties(schema: dict, _depth: int = 0) -> dict:
     """The top-level property map of an object schema, merging allOf fragments and unwrapping the
@@ -998,6 +1264,8 @@ def _param_line(p: dict) -> str:
     description and example. Every optional param says 'optional' out loud — encoding optional as
     the *absence* of a marker reads to a small model as 'listed, therefore needed'."""
     bits = [p["in"], p["type"] or "?", "required" if p["required"] else "optional"]
+    if parameter_format(p):
+        bits.append(f"format={parameter_format(p)}")
     if p.get("deprecated"):
         bits.append("DEPRECATED")
     if p.get("default") is not None:
@@ -1015,7 +1283,14 @@ def _param_line(p: dict) -> str:
     ex = f" [example: {p['example']}]" if p.get("example") is not None else ""
     return head + desc + ex
 
-def endpoint_listing(endpoints, field_limit: int = 15, param_detail: bool = False) -> str:
+def endpoint_listing(
+    endpoints,
+    field_limit: int = 15,
+    param_detail: bool = False,
+    include_notes: bool = False,
+    include_response_tree: bool = True,
+    include_request_tree: bool = False,
+) -> str:
     """One grounded block per endpoint: method, path, description, documented top-level response
     fields, parameters, required body fields and OAuth scopes — so the describe/discovery routes can
     answer 'what does it return' / 'is this required' / 'what scopes' from real spec data instead of
@@ -1029,8 +1304,9 @@ def endpoint_listing(endpoints, field_limit: int = 15, param_detail: bool = Fals
         # The flat line above is only the TOP level. Nested objects/arrays carry the fields users
         # actually ask about ("what's inside `collection`"), so the full tree goes in too — a
         # bigger budget when one endpoint is in focus, a tight per-endpoint one when several are.
-        tree = response_tree(e.method, e.path,
-                             TREE_BUDGET_SINGLE if param_detail else TREE_BUDGET_MULTI)
+        tree = (response_tree(e.method, e.path,
+                              TREE_BUDGET_SINGLE if param_detail else TREE_BUDGET_MULTI)
+                if include_response_tree else "")
         params = endpoint_params(e.method, e.path)
         pnames = [f"{p['name']} ({p['in']}, {'required' if p['required'] else 'optional'})"
                   for p in params]
@@ -1071,15 +1347,25 @@ def endpoint_listing(endpoints, field_limit: int = 15, param_detail: bool = Fals
         if tree:
             lines.append("full response shape (all nested levels):")
             lines.append(tree)
-        if param_detail:
-            rtree = request_tree(e.method, e.path)
+        if param_detail or include_request_tree:
+            rtree = request_tree(
+                e.method,
+                e.path,
+                TREE_BUDGET_SINGLE if param_detail else TREE_BUDGET_MULTI,
+            )
             if rtree:
                 lines.append("full request-body shape (all nested levels):")
                 lines.append(rtree)
-        if param_detail:
+        if param_detail or include_notes:
             notes = (ENDPOINT_SCHEMAS.get((e.method.upper(), e.path)) or {}).get("notes")
             if notes:
-                lines.append(f"notes from the docs: {notes}")
+                # Multi-candidate discovery needs operation semantics ("creates a new booking") but
+                # cannot afford eight full prose blocks in an 8k context. Single-endpoint detail keeps
+                # the existing full captured note; discovery gets a compact, explicitly documented one.
+                shown_notes = notes if param_detail or len(notes) <= 260 else (
+                    notes[:260].rstrip() + " ... [endpoint notes truncated]"
+                )
+                lines.append(f"notes from the docs: {shown_notes}")
             if params:
                 lines.append("parameters:")
                 lines.extend(_param_line(p) for p in params)
@@ -1176,12 +1462,20 @@ def verify_endpoint_mentions(answer: str, spec: "ApiSpec") -> str:
     lines.append("      Treat those parts of the answer as unreliable; the rest came from the spec.")
     return "\n".join(lines)
 
+def grounded_answer_text(prompt: str, spec: "ApiSpec") -> tuple[str, str]:
+    """Return a grounded answer and any endpoint-verification warning.
+
+    Keeping this separate from terminal rendering lets the Streamlit UI use the exact same
+    grounding check without redirecting stdout or scraping console text.
+    """
+    answer = llm.invoke(_fit_prompt(prompt)).content
+    return answer, verify_endpoint_mentions(answer, spec)
+
 def grounded_answer(prompt: str, spec: "ApiSpec") -> None:
     """Run a grounded prompt and print the answer, then verify the endpoints it named. Every
     spec-answering route goes through here so the check can't be forgotten at one of them."""
-    answer = llm.invoke(_fit_prompt(prompt)).content
+    answer, warning = grounded_answer_text(prompt, spec)
     print(answer)
-    warning = verify_endpoint_mentions(answer, spec)
     if warning:
         print(warning)
 
@@ -1245,6 +1539,11 @@ def parse_openapi(spec_source: str) -> ApiSpec:
                     seen.add(key)
                     params.append(p)
             scopes, auth_schemes = _op_security(op, spec.get("security"))
+            # Server override, operation level first, then path-item level (OpenAPI allows both).
+            op_server, op_server_template = _server_url(
+                op.get("servers") or (ops.get("servers") if isinstance(ops, dict) else None),
+                spec_source,
+            )
             media = _request_media_type(op)
             if not media and _op_request_schema(op) is not None:
                 # Swagger 2.0 falls back to the document-level `consumes`
@@ -1256,7 +1555,15 @@ def parse_openapi(spec_source: str) -> ApiSpec:
                 "response": _op_response_schema(op),
                 "scopes": scopes,
                 "auth_schemes": auth_schemes,
+                # Per-operation host. Empty means "use the spec's base_url"; a template means the
+                # host is only knowable at runtime, and the call must be refused, not guessed.
+                "server": op_server,
+                "server_template": op_server_template,
+                # An explicit empty security array means this operation is intentionally public,
+                # even when the rest of the API has document-level authentication.
+                "security_explicit_none": op.get("security") == [],
                 "params": params,
+                "param_any_of": _parameter_any_of_groups(prose, params),
                 "notes": notes,
                 "content_type": media,
                 "deprecated": bool(op.get("deprecated", False)),
@@ -1371,19 +1678,30 @@ def _spec_ancestors(url: str) -> list[str]:
             out.append(urlunparse(trimmed))
     return list(reversed(out))                                # innermost (most specific) spec first
 
-def find_openapi_spec(docs_url: str) -> str | None:
+def find_openapi_spec(
+    docs_url: str,
+    progress: Callable[[int, str], None] | None = None,
+) -> str | None:
     """Locate an OpenAPI/Swagger spec for a docs site. Returns its URL, or None."""
+    report = progress or (lambda _percent, _message: None)
     # 0. The URL itself might already be a spec
+    report(10, "Checking whether the supplied source is an OpenAPI document")
     if _is_openapi(docs_url):
+        report(55, "The supplied source is a valid OpenAPI document")
         return docs_url
 
     # 0.5. ...or it may point INTO one (a portal's "export this model" link). Walk up to the spec.
-    for ancestor in _spec_ancestors(docs_url):
+    ancestors = _spec_ancestors(docs_url)
+    for index, ancestor in enumerate(ancestors):
+        report(15 + int(15 * (index + 1) / max(len(ancestors), 1)),
+               "Checking whether the source points inside an OpenAPI document")
         if _is_openapi(ancestor):
             print(f"[ok] That URL points into a spec, not at an endpoint reference - walked up to it.")
+            report(55, "Found the parent OpenAPI document")
             return ancestor
 
     # 1. Links on the docs page that look like a spec
+    report(32, "Inspecting documentation links for an OpenAPI document")
     try:
         _, links = fetch_text(docs_url)
     except requests.RequestException:
@@ -1399,25 +1717,46 @@ def find_openapi_spec(docs_url: str) -> str | None:
     candidates += [root + p for p in well_known]
 
     # 3. First candidate that actually parses as a spec wins
-    for url in dict.fromkeys(candidates):        # dedupe, keep order
+    candidates = list(dict.fromkeys(candidates))  # dedupe, keep order
+    for index, url in enumerate(candidates):
+        report(35 + int(20 * (index + 1) / max(len(candidates), 1)),
+               f"Validating OpenAPI candidate {index + 1} of {len(candidates)}")
         if _is_openapi(url):
+            report(55, "Found a valid OpenAPI document")
             return url
+    report(55, "No machine-readable OpenAPI document was found")
     return None
 
-def onboard(url: str) -> ApiSpec:
+def onboard(
+    url: str,
+    progress: Callable[[int, str], None] | None = None,
+) -> ApiSpec:
     """OpenAPI-first: clean parse if a spec exists, else fall back to the scraper."""
     global _SPEC_ROOT, SPEC_PROVENANCE
+    report = progress or (lambda _percent, _message: None)
+    report(2, "Starting API onboarding")
     ENDPOINT_SCHEMAS.clear()   # drop any previous spec's schemas; parse_openapi repopulates
     _SPEC_ROOT = {}            # ...and its $ref root, so a scraped fallback can't audit stale refs
     SPEC_PROVENANCE = ""
-    spec_url = find_openapi_spec(url)
+    spec_url = find_openapi_spec(url, progress=report)
     if spec_url:
         print(f"[ok] Found OpenAPI spec: {spec_url} - using clean parse.")
         SPEC_PROVENANCE = "openapi"
-        return parse_openapi(spec_url)
+        report(65, "Parsing paths, authentication, parameters, and schemas")
+        spec = parse_openapi(spec_url)
+        report(92, f"Parsed {len(spec.endpoints)} documented endpoints")
+        report(100, "Onboarding complete")
+        return spec
     print("[--] No OpenAPI spec found - falling back to doc scraping.")
     SPEC_PROVENANCE = "scraped"
-    return extract_from_pages(crawl(url))
+    report(62, "Crawling documentation pages")
+    pages = crawl(url)
+    report(78, f"Read {len(pages)} documentation page(s)")
+    report(84, "Extracting endpoints from documented method/path evidence")
+    spec = extract_from_pages(pages)
+    report(96, f"Extracted {len(spec.endpoints)} endpoint claim(s) from prose")
+    report(100, "Onboarding complete")
+    return spec
 
 def _onboard_target(text: str) -> str | None:
     """Deterministic routing: return an onboarding source (URL or local spec path) if the input
@@ -1504,7 +1843,7 @@ def _query_methods(query: str) -> tuple[list[str], bool]:
     """Infer the HTTP method(s) a query implies. Returns (methods, explicit): `explicit` is True when
     the user literally typed a method token (GET/POST/...), which callers may HARD-filter on; a
     verb-implied method (from _VERB_METHODS) is only a soft hint and must not hard-exclude."""
-    q = query.lower()
+    q = _expand_query_aliases(query).lower()
     explicit = [m for m in _CRUD_METHODS if re.search(rf"\b{m.lower()}\b", q)]
     if explicit:
         return explicit, True
@@ -1519,7 +1858,7 @@ def _exact_path_matches(spec: ApiSpec, query: str) -> list[Endpoint]:
     most specific path. [] if no path was named. This is the high-confidence 'the user named THIS
     endpoint' signal, shared by _find_endpoints and _named_endpoint so a fuzzy keyword hit can never
     masquerade as an explicit name (which would wrongly pre-empt semantic discovery)."""
-    q = query.lower()
+    q = _expand_query_aliases(query).lower()
     # Exact path named in the text, e.g. "GET /meetings/{meetingId}/recordings/analytics_summary".
     exact = [e for e in spec.endpoints if e.path.lower() in q]
     if not exact:
@@ -1551,7 +1890,7 @@ def _find_endpoints(spec: ApiSpec, query: str, limit: int = 5) -> list[Endpoint]
     #    on substrings so "recording"/"analytics" hit "recordings"/"analytics_summary". A method the
     #    text implies (create->POST, "update"->PATCH/PUT) boosts matching endpoints so the CRUD verb —
     #    which lives in the method, not the path — breaks otherwise-tied segment scores.
-    q = query.lower()
+    q = _expand_query_aliases(query).lower()
     methods, _ = _query_methods(query)
     qwords = [w for w in re.findall(r"[a-z_]+", q) if len(w) >= 4]
     def sig(path: str) -> list[str]:
@@ -1685,15 +2024,20 @@ def run_grounded_call(e: Endpoint, base_url: str) -> None:
     # 4. Auth placement comes from the SPEC, not from a guess. An `apiKey in query` scheme has to go
     #    into the URL, so this is resolved before the URL is assembled.
     schemes = endpoint_auth_schemes(e.method, e.path)
-    kind, cred_name, template = _credential_placement(schemes)
-    if not schemes:
-        print("     (the spec documents no auth for this endpoint - assuming a bearer token)")
-    else:
+    kind = cred_name = template = ""
+    if schemes:
         print(f"     auth: {auth_instructions(e.method, e.path)}")
+        try:
+            kind, cred_name, template = _credential_placement(schemes)
+        except ValueError as exc:
+            print(f"  [!] {exc} Refusing to guess; call cancelled.")
+            return
+    else:
+        print("     (the spec documents no authentication for this endpoint)")
 
     # 5. Get a token for the host if we don't already have one (never shown to the model).
     probe_host = urlparse(base_url).netloc
-    if probe_host and probe_host not in SECRETS:
+    if schemes and probe_host and probe_host not in SECRETS:
         label = (f"{cred_name} header" if kind == "header" and cred_name != "Authorization"
                  else f"{template.split()[0] if ' ' in template else 'API'} token")
         try:
@@ -1705,18 +2049,32 @@ def run_grounded_call(e: Endpoint, base_url: str) -> None:
             SECRETS[probe_host] = tok
 
     headers = {}
-    if probe_host in SECRETS:
+    cookies = {}
+    if schemes and probe_host in SECRETS:
         # Placeholder only; the real token is substituted inside _do_http_call, at HTTP time.
         if kind == "query":
             query[cred_name] = "{{TOKEN}}"
+        elif kind == "cookie":
+            cookies[cred_name] = "{{TOKEN}}"
         else:
             headers[cred_name] = template
+    if cookies:
+        headers["Cookie"] = "; ".join(f"{key}={value}" for key, value in cookies.items())
 
     # 6. Assemble the full URL (after any query-placed credential is in `query`).
-    if not base_url:
+    #    Honour a per-operation server override — some APIs host uploads, downloads and OAuth on
+    #    different hosts than the main base URL.
+    try:
+        call_base = endpoint_base_url(e.method, e.path, base_url)
+    except ValueError as exc:
+        print(f"  ({exc}; cancelling)")
+        return
+    if not call_base:
         print("  (no base_url on this spec - can't build an absolute URL; cancelling)")
         return
-    url = base_url.rstrip("/") + path + ("?" + urlencode(query) if query else "")
+    if call_base.rstrip("/") != (base_url or "").rstrip("/"):
+        print(f"  [note] this endpoint is served from {call_base}, not the spec's {base_url}.")
+    url = call_base.rstrip("/") + path + ("?" + urlencode(query) if query else "")
     host = urlparse(url).netloc
 
     ctype = (ENDPOINT_SCHEMAS.get((e.method, e.path)) or {}).get("content_type") or ""
@@ -1756,6 +2114,11 @@ if __name__ == "__main__":
     last_spec: ApiSpec | None = None   # most recent onboarding result, for the `extract` command
     last_endpoint: Endpoint | None = None   # endpoint the previous turn settled on, for follow-ups
     list_cursor = 0                    # how far the user has paged through the endpoint list
+
+    # Confirm the backend before the first question, and SAY which one answered. A quiet
+    # downgrade to the 7B local model would still produce confident-looking answers.
+    verify_provider()
+    print(provider.status_banner())
 
     print("Agent ready. Type 'end session' to quit.")
     while True:

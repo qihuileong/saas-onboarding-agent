@@ -1,123 +1,107 @@
 # SaaS Onboarding Agent
 
-**A local, agentic assistant that reads a SaaS product's API docs and bootstraps a real, grounded integration — no cloud, no API keys, no cost.**
+**An AI agent that reads a SaaS product's API docs, answers questions about them, and helps you make your first real API call.**
 
-Point it at a docs URL or an OpenAPI spec. It extracts a structured API spec (base URL, auth, endpoints), answers "which endpoint does X / what's the payload," and — on request — makes a **real, authenticated HTTP call** on your behalf. Runs entirely on a local 7B model via [Ollama](https://ollama.com).
+Give it a docs link or an OpenAPI spec, and you can:
+- **Ask in plain English:** "which endpoint lets me update a meeting?"
+- **Explore** every endpoint, with its inputs and example payloads
+- **Build and send a real request**, reviewing exactly what will be sent first
 
-> **The engineering focus:** making a *small* local model behave reliably — no hallucinated endpoints, no leaked secrets, no fabricated results. The interesting work is the guardrails, not the happy path.
-
----
-
-## Problem
-
-Every new SaaS tool means someone technical manually reading API docs: *base URL? auth? which endpoints? shape of a first request?* — the same read → parse → try loop before your first successful call. This automates that discovery step.
+*Actively in development and testing.*
 
 ---
 
-## Architecture
+## The problem
 
-Onboarding is **OpenAPI-first**: a machine-readable spec is parsed deterministically (no LLM); scraping is the fallback.
+Before anyone can integrate a new SaaS tool, someone technical has to dig through its API docs. What's the base URL? How do you log in? Which endpoint do I need? What does a request look like? Then it's trial and error until the first call works, and the whole thing starts again with the next tool.
+
+An LLM seems like the obvious fix, but it brings a new problem: **it gives wrong answers as confidently as right ones.** An invented endpoint looks just like a real one until the call fails. So the real design question became: *how do you make an AI's answers about an API trustworthy?*
+
+---
+
+## How it works
 
 ```mermaid
 flowchart LR
-    U[Docs URL / spec] --> W{URL points into<br/>a spec?}
-    W -->|Yes| A[_spec_ancestors<br/>walk up to the spec]
-    A --> R{OpenAPI spec?}
-    W -->|No| R
-    R -->|Yes| P[parse_openapi<br/>deterministic, no LLM]
-    R -->|No| E{literal METHOD /path<br/>in the page?}
-    E -->|No| X[refuse to onboard]
-    E -->|Yes| C[crawl + extract<br/>Pydantic-constrained LLM]
-    P --> S[Structured ApiSpec<br/>base_url · auth · endpoints]
+    U[Docs link or spec] --> R{OpenAPI spec<br/>found?}
+    R -->|Yes| P[Parse directly<br/>no LLM]
+    R -->|No| E{Real endpoints<br/>on the page?}
+    E -->|Yes| C[Extract with LLM]
+    E -->|No| X[Stop, don't guess]
+    P --> S[Structured API spec]
     C --> S
-    S --> V[spec_coverage:<br/>report what parsing yielded]
-```
-
-Each **conversation turn** is routed by intent — deterministic decisions taken *out* of the weak model:
-
-```mermaid
-flowchart TD
-    Q[User turn] --> K{intent?}
-    K -->|list/page spec| L[deterministic slice]
-    K -->|named endpoint / describe| D[spec lookup → bare LLM<br/>no tools = can't hallucinate a call]
-    K -->|payload/response example| X[synthesize from schema]
-    K -->|which endpoint does X?| G[RAG: embed endpoints,<br/>retrieve top-k, LLM phrases]
-    K -->|test / call it| A[ReAct agent → real HTTP]
-    A -->|needs auth| Z[authorize: human-in-the-loop token]
-    Z --> A
+    S --> Q[Ask questions]
+    S --> A[Review and send<br/>a real request]
 ```
 
 ---
 
-## Design decisions (the reliability layer)
+## Design decisions
 
-| # | Decision | Why it matters |
-| :- | :--- | :--- |
-| 🔐 | **Secrets never reach the model** | Token flows `human → interrupt() → SECRETS dict → HTTP headers`. The model only ever emits `Bearer {{TOKEN}}`; the real value is substituted inside `make_api_call`, never in message history. |
-| 🎯 | **Structured output > bigger model** | Extraction is constrained decoding via Pydantic (`with_structured_output`), so the model *can't* return anything but schema-valid JSON. Killed hallucinated endpoints on 7B — no extra VRAM. |
-| 🚧 | **Evidence gate before extraction** | Structured output constrains the *shape* of an answer, never whether there was anything to answer. Handed a Stoplight **model export** (a bare JSON-Schema fragment — no `paths:`, zero HTTP verbs), extraction returned **12 confident endpoints** assembled from nouns in the schema: every noun real, every method and path parameter invented, every one schema-valid. `_has_endpoint_evidence` now requires a literal `METHOD /path` pair before a chunk ever reaches the model, and `extract_from_pages` **raises** rather than onboarding from guesses. |
-| 🧱 | **Grounding guards** | `make_api_call` refuses any path whose segments never appeared in fetched docs. The system prompt treats only real Tool Messages as truth. |
-| 🔎 | **Verify the model's *output*, not just its input** | The 7B obeyed the grounding prompt for four turns, then emitted `POST /scheduled_events` — inventing a verb because the collection existed, and attaching another endpoint's required fields to it. Retrieval was correct; the model added a fact that was never in context, so no prompt wording fixes it. `verify_endpoint_mentions` re-extracts every `METHOD /path` from the answer and checks it against the spec; all three spec-answering routes go through `grounded_answer`, so the check can't be forgotten at one call site. |
-| 📉 | **Report coverage — extraction fails silently** | An unresolved `$ref` renders as `{}`; a `$ref` parameter is skipped; scopes in prose come back `[]`. Nothing raises — the agent just describes a smaller, emptier API than the real one, and you find out several turns later via a confidently wrong answer. `spec_coverage()` prints what the parse actually *yielded* (endpoints, how many carry auth/params/schemas, plus a `$ref` audit: resolved / broken / remote). A scraped spec is labelled `SCRAPED, NOT PARSED` — its zeros are structural, not a parser bug. |
-| 🗺️ | **OpenAPI-first — and *find* the spec** | If a spec exists, parse it deterministically (URL or local file, JSON **or** YAML). Doc portals export *pieces* of a spec by appending a pointer to its own path (`…/openapi.yaml/components/schemas/Event`); `_spec_ancestors` walks structurally back up to the spec itself, and every candidate is still validated. On that URL it's the difference between 12 fabricated endpoints and the real **61**. |
-| 🧭 | **Intent routing + RAG** | A 7B can't be trusted to pick tools, so the REPL routes per turn. Discovery uses embeddings (`nomic-embed-text`, in-memory cosine) to retrieve the real endpoints instead of letting the model confabulate from a truncated context. |
-| 🏠 | **Fully local** | Ollama = no paid API, no data leaves the machine, runs on an 8 GB consumer GPU. |
+### 1. Only use AI where it's needed.
 
-The routing is an honest *reliability substitute* for a weak model — with a frontier model you'd delete most of it and give the agent a `search_endpoints` tool.
+An OpenAPI spec is already structured, so plain code reads it, with no chance of the model inventing something. The LLM only steps in when there's no spec.
+
+*Trade-off:* plain web pages are still less reliable than specs.
+
+### 2. No evidence, no answer.
+
+Forcing the model to reply in a strict format fixed messy output, but not false output. Given a page with no endpoints, it returned **12 convincing fakes** in perfect format. Now the page must contain real endpoints before the model sees it, and the app traces partial pages back to the full spec. That same link now gives the **61 real endpoints**.
+
+*Trade-off:* it sometimes refuses instead of guessing. I prefer that.
+
+### 3. Check the answer, not just the prompt.
+
+Even with the right information in front of it, the model still made up an endpoint. Better prompt wording couldn't guarantee a fix, so code now checks every endpoint in an answer against the spec.
+
+*Trade-off:* the check is only as good as the spec it compares against.
+
+### 4. Search first, even with a big context window.
+
+Sending all 594 Stripe operations would take about **394K tokens** per question. Sending only the 8 most relevant takes about **6K**, so cost doesn't grow with the size of the API.
+
+*Trade-off:* if search misses the right endpoint, the model never sees it.
+
+### 5. A person approves every real request in the browser app.
+
+You see the exact request before it's sent. Credentials never reach the model, and are hidden in previews and logs.
+
+*Trade-off:* one extra click, in exchange for no surprise changes to a live account.
+
+### 6. Start local, then move to a stronger model.
+
+The first version ran entirely on a 7B model on my own machine: free and private, but unreliable and short on context. I moved the reasoning to DeepSeek and kept the local model as a backup. Switching to the backup is always announced, because a weaker model sounds just as confident.
+
+*Trade-off:* prompts now leave the machine, so fully local mode is still an option.
 
 ---
 
 ## Quickstart
 
-**Prereqs:** Python ≥ 3.14 · [uv](https://docs.astral.sh/uv/) · [Ollama](https://ollama.com) with models pulled:
+You'll need Python 3.14+, [uv](https://docs.astral.sh/uv/) and [Ollama](https://ollama.com).
+
 ```bash
-ollama pull qwen2.5:7b        # agent / chat model
-ollama pull nomic-embed-text  # embeddings for discovery RAG (falls back to keyword if absent)
-```
-```bash
-uv run python agent.py        # interactive agent — the main program
-#   type a docs URL or local spec path (JSON/YAML); ask it to describe / find / test endpoints
-#   commands:  extract  (dump full spec)   |   end session  (quit)
+ollama pull nomic-embed-text   # endpoint search
+ollama pull qwen2.5:7b         # local backup model
+uv run streamlit run streamlit_app.py
 ```
 
-**Try it:** onboard a spec, then ask natural questions —
-```
-you> read: ./openapi.json
-you> which endpoint lets me update a meeting?      # → RAG discovery
-you> what's the payload for PATCH /meetings/{id}?  # → example synthesized from schema
-you> test the list endpoint                        # → real, grounded HTTP call
-```
+To use DeepSeek, add `DEEPSEEK_API_KEY=...` to a `.env` file. Without a key, everything runs locally.
 
----
+Prefer the terminal? Run `uv run python agent.py`.
 
-## Scope & limitations
+> **Privacy:** with DeepSeek on, your questions, the API docs and failed API responses may be sent to DeepSeek. Credentials are not. Set `LLM_PROVIDER=ollama` to keep prompts on your machine.
 
-Deliberately scoped as a **bootstrapping accelerator and portfolio piece, not a production tool.**
+## Current limits
 
-- **Built for small-to-moderate APIs.** The whole thing runs on a local 7B at `num_ctx=8192`, so an endpoint's full documentation — every parameter, plus its request and response schema expanded to *all* nested levels — has to fit in a few thousand tokens. That holds comfortably for typical SaaS specs (across Calendly's 61 endpoints a complete nested response tree is ~600 chars at the median, ~2.4 KB at the worst). A very large or deeply nested API — sprawling polymorphic schemas, dozens of levels, huge `oneOf` unions — will exceed that budget on a single machine with 8 GB VRAM. It degrades rather than breaks: the schema is cut to fit and **labelled `[!] TRUNCATED`** in the same breath, so the model states plainly that it is not the full schema and points you at the vendor's docs, instead of presenting a partial API as a complete one. Bigger APIs want a bigger context window, not a code change.
-- **Output grounding assumes the spec is ground truth.** `verify_endpoint_mentions` validates an answer *against the parsed spec*, so it is useless when the spec itself is the fabrication — a scraped `POST /scheduled_events` gets certified as real. That assumption is precisely what the upstream evidence gate exists to protect, and why a scraped spec is labelled as uncorroborated rather than merely under-annotated.
-- **Discovery is only as good as a small local embedder** — vocabulary-overlap queries land; hard synonym leaps ("set up a video call" → *meeting*) can miss.
-- **Session state is in-memory** (`MemorySaver`) — a restart loses history; the RAG index rebuilds once per spec per session (~45s, no disk cache yet).
-- **Large *scraped* doc sets are front-truncated** before extraction; the clean lane is OpenAPI. Scrape fallback is noisy on sprawling hypermedia docs (e.g. GitHub) — an accepted trade-off.
-- **Verified against:** deterministic OpenAPI parse (Swagger Petstore 2.0 **and** 3.0, Calendly 61-endpoint spec, Zoom 184-endpoint spec); secret-handling proven end-to-end on `httpbingo.org/bearer`. Real third-party `200`s shown on public/no-auth endpoints.
-- **Call-fidelity audit:** `tests/test_call_fidelity.py` asserts the parser keeps every fact an HTTP request depends on — where the credential goes (`apiKey in header api_key` ≠ `Bearer`), request bodies in both OpenAPI 3 and Swagger 2.0 layouts, media types, nested required fields, validation constraints, `deprecated`. Runs against pinned specs in `tests/fixtures/` (pinned deliberately — a hosted spec that gains endpoints between runs makes a vendor release look like a regression).
+- Works best with an OpenAPI spec; reading plain web pages is less reliable
+- Sends JSON requests only, with no file uploads or form data yet
+- Sessions aren't saved after a restart
 
-**Shipped:** local JSON/YAML specs · intent routing + RAG discovery · method-aware matching (`update`→PATCH) · endpoint pagination · last-endpoint memory for follow-ups · fully-nested schema expansion with announced truncation · evidence gate before extraction · spec walk-up from a pointer URL · output-side endpoint verification · scraped-vs-parsed provenance in the coverage report · per-turn error safety net.
+## Tests
 
-**Next:** persist the RAG index to disk · Streamlit UI (the hard part: mapping the `interrupt()` auth handoff onto Streamlit reruns) · code-snippet generation built from *real tool results*.
-
----
+Six offline test suites cover parsing, answer checking, credentials and the full browser flow, using real Calendly and Box specs. Commands and design notes are in [CLAUDE.md](CLAUDE.md).
 
 ## Tech stack
 
-**Python 3.14** · **LangGraph** (`create_react_agent`, `interrupt`, `MemorySaver`) · **Ollama** (`qwen2.5:7b`, `nomic-embed-text`) · **Pydantic** (constrained extraction) · **requests + BeautifulSoup** (scraping) · **pyyaml** · **uv** (packaging).
-
-| File | Role |
-| :--- | :--- |
-| **`agent.py`** | The project. ReAct agent + tools (`fetch_url`, `make_api_call`, `authorize`), OpenAPI-first `onboard()`, intent-routing REPL, RAG discovery index. |
-| **`scraper.py`** | `fetch_text` (strips boilerplate, returns text + links) and `crawl` (BFS over doc pages). |
-| **`extract.py` / `main.py`** | One-shot prose-summary path + its CLI entry point. |
-
----
-
-*A hands-on study in agentic workflow design, local-LLM reliability, and safe credential handling.*
+Python · LangGraph · Streamlit · DeepSeek · Ollama · Pydantic · RAG with local embeddings
