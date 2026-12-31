@@ -142,16 +142,15 @@ check(
     "onboarding preserves all 61 fixture endpoints in session state",
 )
 check(
-    any("Never paste" in warning.value for warning in onboarded.warning),
+    any("Never paste" in caption.value for caption in onboarded.caption),
     "Chat visibly warns against pasting credentials",
 )
 check(
     any(
-        "run this: POST /one_off_event_types" in info.value
-        and "call GET /users/me" in info.value
-        for info in onboarded.info
+        "call GET /users/me" in caption.value
+        for caption in onboarded.caption
     ),
-    "Chat shows exact phrases that trigger a populated inline request",
+    "Chat shows an exact phrase that triggers a populated inline request",
 )
 original_source = onboarded.session_state["source"]
 text_input(onboarded, "Docs URL or local spec path").input(
@@ -415,7 +414,7 @@ check(
     prefilled.session_state["call_origin"] == "manual"
     and prefilled.session_state["pending_call"] is None
     and any(
-        "is not sent" in message["content"]
+        "Nothing is sent until you confirm" in message["content"]
         for message in prefilled.session_state["messages"]
         if message["role"] == "assistant"
     ),
@@ -491,8 +490,8 @@ check(
     "the inline composer records the endpoint while Chat remains active",
 )
 check(
-    any("Linked to Chat" in caption.value for caption in linked.caption),
-    "the inline composer makes its Chat linkage visible before sending",
+    any("Nothing is sent until you confirm" in item.value for item in linked.markdown),
+    "Chat says that nothing is sent before the user confirms",
 )
 prepare(linked)
 check(
@@ -765,7 +764,7 @@ choose_endpoint(required_input, "GET /event_types/{uuid}")
 prepare(required_input)
 check(
     required_input.session_state["pending_call"] is None
-    and any("`uuid` is required" in error.value for error in required_input.error),
+    and any("Fill in `uuid`" in error.value for error in required_input.error),
     "an empty required field stops preparation instead of using a sample",
 )
 

@@ -1,3 +1,4 @@
+import base64
 from langchain_core.tools import tool
 import provider
 import math
@@ -6,22 +7,26 @@ from scraper import fetch_text
 import requests
 from langgraph.checkpoint.memory import MemorySaver
 import getpass
-from urllib.parse import urlparse
 from langgraph.types import interrupt, Command
+from langgraph.errors import GraphRecursionError
 import re
 import os
 import json
 import yaml
 import textwrap
-from typing import Callable
+import time
+from dataclasses import dataclass, field
+from typing import Any, Callable
 from pydantic import BaseModel, Field
 from collections import Counter
 from scraper import crawl
-from urllib.parse import urlparse, urljoin, urlunparse
+from urllib.parse import quote, unquote, urlencode, urlparse, urljoin, urlunparse
+from langchain_core.messages import SystemMessage, trim_messages
+from redaction import mask_placeholders, protect, redact_chat_text, redact_log_text, scrub
 
-API_VERSION = 4
+API_VERSION = 10
 
-SECRETS: dict[str, str] = {}   # host -> token. Never enters `messages`, so the model never sees it.
+SECRETS: dict[str, str] = {}   # host -> token ("host#2" for a second one). Never enters `messages`, so the model never sees it.
 DOC_CORPUS: list[str] = []           # all doc text fetched so far (grounding evidence)
 # (METHOD, path) -> {"request": schema|None, "response": schema|None}. Populated from the OpenAPI
 # spec at parse time so we can synthesize grounded example payloads on demand. Kept OUT of the model's
@@ -78,58 +83,109 @@ def fetch_url(url: str) -> str:
     link_block = "\n".join(links[:40])
     return f"{_truncate(text, 4000, 'page text')}\n\n--- LINKS ON THIS PAGE ---\n{link_block}"
 
+MAX_CREDENTIALS = 4        # some APIs need several at once, such as an API key and an app key
+
+
+def token_placeholder(position: int = 1) -> str:
+    return "{{TOKEN}}" if position == 1 else f"{{{{TOKEN{position}}}}}"
+
+
+def secret_slot(host: str, position: int = 1) -> str:
+    return host if position == 1 else f"{host}#{position}"
+
+
+def _placeholder_forms(position: int) -> tuple[str, str, str]:
+    """As written, and as `urlencode` writes it into a query string."""
+    plain = token_placeholder(position)
+    encoded = quote(plain, safe="")
+    return plain, encoded, encoded.replace("%7B", "%7b").replace("%7D", "%7d")
+
+
+def _ungrounded_reason(url: str) -> str:
+    """Grounding guard: why this URL may not be called, or "" when its path appeared in the docs."""
+    corpus = " ".join(DOC_CORPUS).lower()
+    segments = [
+        s for s in urlparse(url).path.split("/")
+        if s and not _looks_like_id(s) and s.lower() not in SKIP_SEGMENTS
+    ]
+    ungrounded = [s for s in segments if s.lower() not in corpus]
+    if not ungrounded:
+        return ""
+    return (f"Refusing to call {url}: path segment(s) {ungrounded} were not found in any "
+            f"documentation fetched so far. Read the relevant reference page first.")
+
+
+def _missing_credential_reason(url: str, headers: dict | None) -> str:
+    host = urlparse(url).netloc
+    text = " ".join([url, *(str(v) for v in (headers or {}).values())])
+    if not any(form in text and not SECRETS.get(secret_slot(host, n))
+               for n in range(1, MAX_CREDENTIALS + 1) for form in _placeholder_forms(n)):
+        return ""
+    return (f"No credential stored for {host}. "
+            f"Call authorize('{host}') to obtain one, then retry this request.")
+
+
+def looks_like_html(body: str, content_type: str = "") -> bool:
+    """True for a web page (a login or error page) where API data was expected."""
+    if "text/html" in (content_type or "").lower():
+        return True
+    start = re.sub(r"^(?:\s|\ufeff|<!--.*?-->|<\?xml[^>]*>)+", "", body or "", flags=re.S)[:200].lower()
+    return start.startswith(("<!doctype html", "<html", "<head", "<body"))
+
+
+HTML_NOTICE = "This endpoint returned a web page, not API data."
+
+
 def _do_http_call(url: str, method: str = "GET", headers: dict | None = None,
-                  body: dict | None = None, check_grounding: bool = True,
-                  response_limit: int | None = 500) -> str:
+                  body: Any = None, check_grounding: bool = True,
+                  response_limit: int | None = 500, content: dict | None = None) -> str:
     """Shared real-HTTP execution: grounding guard + token substitution + request. Used by the
     make_api_call tool AND the deterministic grounded-call flow (run_grounded_call). Secrets are
     substituted HERE, at HTTP time, so the real token never lives in headers the caller handled.
     `check_grounding` is skipped by run_grounded_call, whose path comes straight from the parsed
     spec (inherently grounded) and whose only variable segments are USER-supplied param values.
-    Tool/CLI callers keep the small default body limit for model context; the browser UI passes
-    ``None`` because its response is rendered locally and never enters the model prompt."""
+    CLI callers keep the small default body limit; the browser UI passes ``None`` because its
+    response is rendered locally and never enters the model prompt.
+    `content` carries a non-JSON body as `requests` arguments (see `encode_body`)."""
     if check_grounding:
-        # Grounding guard (B): refuse paths whose documented segments we haven't actually read.
-        corpus = " ".join(DOC_CORPUS).lower()
-        segments = [
-            s for s in urlparse(url).path.split("/")
-            if s and not _looks_like_id(s) and s.lower() not in SKIP_SEGMENTS
-        ]
-        ungrounded = [s for s in segments if s.lower() not in corpus]
-        if ungrounded:
-            return (f"Refusing to call {url}: path segment(s) {ungrounded} were not found in any "
-                    f"documentation fetched so far. Read the relevant reference page first.")
-
-    headers = dict(headers or {})
-    host = urlparse(url).netloc
-    token = SECRETS.get(host)
-
-    # A credential can be placed in the QUERY STRING, not just a header (OpenAPI `apiKey, in: query`).
-    # urlencode() percent-encodes the placeholder on the way in, so match both forms — otherwise the
-    # literal text "{{TOKEN}}" is sent as the API key and the call fails as an auth error.
-    PLACEHOLDERS = ("{{TOKEN}}", "%7B%7BTOKEN%7D%7D", "%7b%7bTOKEN%7d%7d")
-    in_url = any(ph in url for ph in PLACEHOLDERS)
+        refusal = _ungrounded_reason(url)
+        if refusal:
+            return refusal
 
     # Guard: if a secret is referenced but we don't have one yet, force authorization first.
-    needs_secret = any("{{TOKEN}}" in str(v) for v in headers.values()) or in_url
-    if needs_secret and not token:
-        return (f"No credential stored for {host}. "
-                f"Call authorize('{host}') to obtain one, then retry this request.")
+    headers = dict(headers or {})
+    missing = _missing_credential_reason(url, headers)
+    if missing:
+        return missing
+    host, tokens = urlparse(url).netloc, []
+    for position in range(1, MAX_CREDENTIALS + 1):
+        token = SECRETS.get(secret_slot(host, position))
+        if not token:
+            continue
+        tokens.append(token)
+        plain, *_ = forms = _placeholder_forms(position)
+        for name, value in headers.items():
+            value = str(value)
+            # HTTP Basic sends Base64. That never contains ":", so a value with one is `user:password`.
+            if value == f"Basic {plain}" and ":" in token:
+                value = "Basic " + base64.b64encode(token.encode("utf-8")).decode("ascii")
+            headers[name] = value.replace(plain, token)
+        # A credential can be placed in the QUERY STRING, not just a header. urlencode()
+        # percent-encodes the placeholder on the way in, so match both forms - otherwise the literal
+        # text "{{TOKEN}}" is sent as the API key and the call fails as an auth error.
+        for ph in forms:
+            url = url.replace(ph, quote(token, safe=""))
 
-    real_headers = {
-        k: (v.replace("{{TOKEN}}", token) if token else v)
-        for k, v in headers.items()
-    }
-    if in_url and token:
-        from urllib.parse import quote as _q
-        for ph in PLACEHOLDERS:
-            url = url.replace(ph, _q(token, safe=""))
-
+    payload = content if content is not None else {"json": body}
     try:
-        response = requests.request(method, url, headers=real_headers,
-                                    json=body if body is not None else None, timeout=15)
+        response = requests.request(method, url, headers=headers,
+                                    timeout=15 if content is None else 120, **payload)
     except requests.RequestException as e:
-        return f"Request failed: {e}"
+        # `requests` puts the full URL in its messages, and a query-placed key is part of the URL.
+        detail = str(e)
+        for token in tokens:
+            detail = detail.replace(quote(token, safe=""), "<redacted>").replace(token, "<redacted>")
+        return f"Request failed: {detail}"
     response_body = (
         response.text
         if response_limit is None
@@ -137,18 +193,52 @@ def _do_http_call(url: str, method: str = "GET", headers: dict | None = None,
     )
     return f"Status: {response.status_code}\nBody: {response_body}"
 
+
+def _result_for_model(result: str) -> str:
+    """What the model may see of a real response. Success data stays with the user, as it does in the
+    browser app; a failure is returned (redacted and shortened) so the model can explain it."""
+    if re.match(r"Status: 2\d\d", result):
+        return (f"{result.splitlines()[0]}\nThe call succeeded. The response was shown to the user "
+                f"and is private, so you cannot see its contents. Say it succeeded; do not guess "
+                f"what it contained.")
+    return _truncate(redact_log_text(result), 500, "response body")
+
+
 @tool
 def make_api_call(url: str, method: str = "GET", headers: dict | None = None,
                   body: dict | None = None) -> str:
-    """Make a real HTTP request and return status + body. Pass a JSON `body` for write calls. Use the
-    literal placeholder {{TOKEN}} wherever a secret belongs (e.g. Authorization: 'Bearer {{TOKEN}}')."""
-    return _do_http_call(url, method, headers, body)
+    """Request a real HTTP call. The user sees a preview and must confirm before it is sent. Pass a
+    JSON `body` for write calls. Use the literal placeholder {{TOKEN}} wherever a secret belongs
+    (e.g. Authorization: 'Bearer {{TOKEN}}')."""
+    method = method.upper()
+    refusal = _ungrounded_reason(url) or _missing_credential_reason(url, headers)
+    if refusal:
+        return refusal
+    preview = [f"{method} {mask_placeholders(url)}"]
+    if headers:
+        preview.append("headers: " + mask_placeholders(json.dumps(headers, indent=2)))
+    if body is not None:
+        preview.append("body: " + json.dumps(body, indent=2))
+    # The pause happens before anything is sent. LangGraph re-runs this function from the top when
+    # the user answers, so nothing above this line may have a side effect.
+    if interrupt({"kind": "confirm", "preview": "\n".join(preview)}) is not True:
+        return "The user declined, so nothing was sent. Do NOT retry unless they ask."
+    result = _do_http_call(url, method, headers, body, response_limit=None)
+    print_result(result)
+    return _result_for_model(result)
+
+
+def print_result(result: str) -> None:
+    """Show a response in the terminal, where only the user reads it."""
+    if looks_like_html(result.split("\nBody:", 1)[-1].lstrip()):
+        print(f"  [!] {HTML_NOTICE} Its source:")
+    print(_truncate(result, 4000, "response"))
 
 
 @tool
 def authorize(host: str) -> str:
     """Request a credential for an API host. You will NEVER see the token value."""
-    token = interrupt(f"Provide token for {host}")
+    token = interrupt({"kind": "token", "host": host})
     if token == "__CANCEL__":
         return (f"Authorization cancelled for {host}. Do NOT retry the call. "
                 f"Report that a valid token is required.")
@@ -171,6 +261,9 @@ SYSTEM = """You are an API onboarding assistant.
 - If a call returns 401/403, call `authorize` with the host, then retry.
 - Do NOT invent endpoints, paths, or headers. If you can't find it documented, keep reading.
 - NEVER fabricate, simulate, or write example API responses, tokens, or tool results.
+- The user confirms every make_api_call before it is sent. If they decline, stop.
+- When a call succeeds you see only its status; the user sees the response. Never describe or guess
+  the contents of a successful response.
 - The ONLY valid source of a result is an actual tool call's returned Tool Message.
 - To authorize or call an API you MUST emit a real tool call (authorize / make_api_call).
   Writing the call as text does NOT execute it. If you have not received a real Tool Message,
@@ -199,20 +292,38 @@ extractor = llm.with_structured_output(ApiSpec)
 embedder = provider.embeddings()   # always local: DeepSeek has no embedding endpoint
 ENDPOINT_INDEX: list[Endpoint] = []          # endpoints in the current spec, parallel to ENDPOINT_VECS
 ENDPOINT_VECS: list[list[float]] = []        # their embedding vectors
+EMBED_BATCH = 100
+_INDEX_TIMED_OUT: ApiSpec | None = None       # don't wait the full limit again on every question
 _INDEXED_FOR: ApiSpec | None = None          # which spec the current index was built for (lazy build)
 
 def _endpoint_text(e: Endpoint) -> str:
-    return f"{e.method} {e.path} {e.description}".strip()
+    """What search reads. The start of the notes carries the API's own vocabulary: Calendly's title says
+    "Create Event Invitee" and only the note says it makes a booking. This replaced a synonym list."""
+    notes = (ENDPOINT_SCHEMAS.get((e.method.upper(), e.path)) or {}).get("notes") or ""
+    return f"{e.method} {e.path} {e.description} {notes[:200]}".strip()
 
 def build_endpoint_index(spec: ApiSpec) -> None:
-    """Embed every endpoint once (one batched call) so discovery can retrieve instead of dumping
+    """Embed every endpoint once so discovery can retrieve instead of dumping
     the whole spec into context. Rebuilt on each onboard. Raises if the embed model is unavailable;
     the REPL catches that and falls back to keyword search."""
-    global ENDPOINT_INDEX, ENDPOINT_VECS
+    global ENDPOINT_INDEX, ENDPOINT_VECS, _INDEX_TIMED_OUT
     ENDPOINT_INDEX, ENDPOINT_VECS = [], []
     if not spec.endpoints:
         return
-    ENDPOINT_VECS = embedder.embed_documents([_endpoint_text(e) for e in spec.endpoints])
+    try:
+        texts, vectors = [_endpoint_text(e) for e in spec.endpoints], []
+        started = time.monotonic()
+        # In batches: Ollama's embedding process died on 1,300 endpoints in one request.
+        for start in range(0, len(texts), EMBED_BATCH):
+            if time.monotonic() - started > provider.OLLAMA_SEARCH_SECONDS:
+                raise TimeoutError
+            vectors += embedder.embed_documents(texts[start:start + EMBED_BATCH])
+        ENDPOINT_VECS = vectors
+    except Exception as exc:
+        if not provider.is_timeout(exc):
+            raise
+        _INDEX_TIMED_OUT = spec
+        raise provider.search_timeout() from exc
     ENDPOINT_INDEX = list(spec.endpoints)
 
 def endpoint_index_ready(spec: ApiSpec) -> bool:
@@ -224,6 +335,8 @@ def ensure_endpoint_index(spec: ApiSpec) -> None:
     global _INDEXED_FOR
     if endpoint_index_ready(spec):
         return
+    if _INDEX_TIMED_OUT is spec:
+        raise provider.search_timeout()
     build_endpoint_index(spec)
     _INDEXED_FOR = spec
 
@@ -247,26 +360,10 @@ def search_endpoints_semantic(query: str, k: int = 5) -> list[Endpoint]:
     return [e for _, e in ranked[:k]]
 
 _CLAUSE_SPLIT = re.compile(r"\b(?:then|and then|and|after that|afterwards|next|followed by)\b|[,;]", re.I)
-_QUERY_ALIASES = {
-    # Calendly and several other scheduling APIs call a human attendee an "invitee". Without this
-    # deterministic bridge, keyword fallback ranks event-type endpoints for "add attendees" and
-    # misses the endpoint that actually creates the booking.
-    "attendee": ("invitee",),
-    "attendees": ("invitee", "invitees", "guests"),
-    "guest": ("invitee",),
-    "guests": ("invitee", "invitees"),
-}
-
-def _expand_query_aliases(query: str) -> str:
-    words = set(re.findall(r"[a-z_]+", query.lower()))
-    additions = [alias for word in words for alias in _QUERY_ALIASES.get(word, ())]
-    return query + (" " + " ".join(additions) if additions else "")
-
 def search_endpoints(query: str, k: int = 8) -> list[Endpoint]:
     """Discovery retrieval. Splits a multi-intent query ('create a meeting THEN download the
     recording') into clauses and unions each clause's top matches — a compound query's single
     embedding is diluted and neither intent ranks. Single-intent queries pass straight through."""
-    query = _expand_query_aliases(query)
     clauses = [c.strip() for c in _CLAUSE_SPLIT.split(query) if len(c.strip()) >= 8]
     if len(clauses) <= 1:
         return search_endpoints_semantic(query, k)
@@ -289,14 +386,78 @@ def extract_api_spec() -> ApiSpec:
         "Use ONLY information present in the text — do not invent endpoints.\n\n"
         f"{docs}"
     )
-    return extractor.invoke(prompt)
+    return _with_failover(lambda: extractor.invoke(scrub(prompt)))
+
+def _with_failover(call: Callable[[], Any]) -> Any:
+    """Run one model call. A temporary DeepSeek failure is retried once; if it is still failing, the
+    process moves to Ollama and `provider.BackendSwitched` is raised so the caller rebuilds its
+    prompt. Re-sending the same prompt would hand an 8k model text sized for 1M."""
+    was = provider.PROVIDER_STATUS["active"]
+    try:
+        return call()
+    except Exception as exc:
+        if was != "deepseek":
+            if provider.is_timeout(exc):
+                raise provider.answer_timeout() from exc
+            raise
+        if provider.PROVIDER_STATUS["active"] != "deepseek":   # another session switched meanwhile
+            raise provider.BackendSwitched(provider.PROVIDER_STATUS["reason"]) from exc
+        failure = exc
+        if provider.failure_kind(failure) == "transient":
+            time.sleep(1)
+            try:
+                return call()
+            except Exception as again:
+                failure = again
+        if provider.failure_kind(failure) == "request":
+            raise failure
+        notice = provider.downgrade(failure)
+        _bind_llm()
+        raise provider.BackendSwitched(notice) from failure
+
+
+def ask_model(prompt: str) -> str:
+    """Every free-text model call. `llm` is read at call time, so a fallback takes effect."""
+    return _with_failover(lambda: llm.invoke(scrub(_fit_prompt(prompt))).content)
+
+
+def ask_structured(schema: type[BaseModel], prompt: str) -> Any:
+    """A model call that must return `schema`."""
+    result = _with_failover(
+        lambda: llm.with_structured_output(schema).invoke(scrub(_fit_prompt(prompt))))
+    if result is None:
+        raise ValueError("the model returned no structured answer")
+    return result
+
+
+def _agent_messages(state: dict) -> list:
+    """The tool-agent's prompt, cut to the ACTIVE model's budget. A session that began on DeepSeek
+    can hold far more history than the fallback fits, and Ollama would drop the start silently."""
+    messages = state["messages"]
+    size = lambda msgs: sum(len(str(m.content)) + len(str(getattr(m, "tool_calls", "") or ""))
+                            for m in msgs)
+    budget = MODEL_PROMPT_CHARS - len(SYSTEM)
+    if size(messages) > budget:
+        kept = trim_messages(messages, max_tokens=budget, token_counter=size,
+                             strategy="last", start_on="human")
+        if not kept:   # the newest turn alone is over budget: never drop the question itself
+            starts = [i for i, m in enumerate(messages) if m.type == "human"]
+            kept = messages[starts[-1]:] if starts else messages
+        print(f"  [!] context limit: {len(messages) - len(kept)} older message(s) left out of "
+              f"this answer.")
+        messages = kept
+    protect(SECRETS.values())
+    return [SystemMessage(SYSTEM), *(
+        m.model_copy(update={"content": scrub(m.content)}) if isinstance(m.content, str) else m
+        for m in messages)]
+
 
 checkpointer = MemorySaver()
 agent = create_react_agent(
     llm,
     tools=[fetch_url, make_api_call, authorize],
     checkpointer=checkpointer,
-    prompt=SYSTEM,
+    prompt=_agent_messages,
 )
 
 
@@ -309,7 +470,7 @@ def _bind_llm() -> None:
     extractor = llm.with_structured_output(ApiSpec)
     agent = create_react_agent(
         llm, tools=[fetch_url, make_api_call, authorize],
-        checkpointer=checkpointer, prompt=SYSTEM,
+        checkpointer=checkpointer, prompt=_agent_messages,
     )
 
 
@@ -384,7 +545,7 @@ def extract_from_pages(pages) -> ApiSpec:
             if not _has_endpoint_evidence(chunk):
                 skipped += 1
                 continue
-            spec = extractor.invoke(
+            prompt = (
                 "From the API reference text below, extract ONLY documented request endpoints — "
 "each must be a callable operation with an HTTP method and a path, like a section "
 "titled 'List X' or 'Create Y'. IGNORE URLs that appear inside example JSON response "
@@ -392,6 +553,7 @@ def extract_from_pages(pages) -> ApiSpec:
 "example values and sample curl commands. Use ONLY information present in the text; "
 "do not invent endpoints.\n\n" + chunk
             )
+            spec = _with_failover(lambda: extractor.invoke(scrub(prompt)))
             if spec.base_url.startswith("http"):     # a base_url must be absolute, not a path
                 base_urls.append(spec.base_url)
             if spec.auth_method:
@@ -430,6 +592,45 @@ def _load_spec(source: str) -> dict:
             raw = f.read()
     return yaml.safe_load(raw)
 
+_NAME_MAPS = {"properties", "patternProperties", "$defs", "definitions", "schemas"}
+_DATA_KEYS = {"example", "examples", "default", "enum", "const"}
+
+
+def _normalise_schemas(root: Any) -> None:
+    """Rewrite OpenAPI 3.1's nullable spellings (`type: [string, null]`, `anyOf: [X, {type: null}]`,
+    which every FastAPI spec uses) into 3.0's, in place, so the rest of the code meets one form."""
+    stack, seen = [(root, False)], set()
+    while stack:
+        node, name_map = stack.pop()
+        if id(node) in seen or not isinstance(node, (dict, list)):
+            continue
+        seen.add(id(node))
+        if isinstance(node, list):
+            stack += [(item, False) for item in node]
+            continue
+        if not name_map:
+            kinds = node.get("type")
+            if isinstance(kinds, list):
+                real = [k for k in kinds if k != "null"]
+                node["type"] = real[0] if real else "null"
+                if len(real) < len(kinds):
+                    node["nullable"] = True
+            for key in ("anyOf", "oneOf"):
+                branches = node.get(key)
+                if isinstance(branches, list):
+                    real = [b for b in branches if not (isinstance(b, dict) and b.get("type") == "null")]
+                    if real and len(real) < len(branches):
+                        node[key], node["nullable"] = real, True
+            samples = node.get("examples")
+            if isinstance(samples, list) and samples and "example" not in node:
+                node["example"] = samples[0]
+        for key, value in node.items():
+            if name_map:
+                stack.append((value, False))
+            elif key not in _DATA_KEYS:
+                stack.append((value, key in _NAME_MAPS))
+
+
 def _deref(node, _depth: int = 0):
     """Resolve local `$ref` pointers ("#/components/schemas/Foo") against the spec being onboarded.
     Without this, a spec that defines its payloads by reference collapses to nothing useful:
@@ -445,8 +646,11 @@ def _deref(node, _depth: int = 0):
         seen.add(ref)
         target = _SPEC_ROOT
         for part in ref[2:].split("/"):
-            part = part.replace("~1", "/").replace("~0", "~")   # JSON-Pointer escapes
-            target = target.get(part) if isinstance(target, dict) else None
+            part = unquote(part).replace("~1", "/").replace("~0", "~")   # JSON-Pointer escapes
+            if isinstance(target, list):        # bundlers point into lists: `.../allOf/0`
+                target = target[int(part)] if part.isdigit() and int(part) < len(target) else None
+            else:
+                target = target.get(part) if isinstance(target, dict) else None
             if target is None:
                 return {}
         siblings = {k: v for k, v in node.items() if k != "$ref"}
@@ -454,28 +658,137 @@ def _deref(node, _depth: int = 0):
         _depth += 1
     return node
 
+JSON_TYPE, FORM_TYPE, MULTIPART_TYPE = (
+    "application/json", "application/x-www-form-urlencoded", "multipart/form-data")
+
+
+def _preferred_media(content: dict) -> str:
+    """Which documented media type to send or read. The schema and the Content-Type must come from the
+    SAME entry, so both callers use this."""
+    for wanted in (JSON_TYPE, MULTIPART_TYPE, FORM_TYPE):
+        if wanted in content:
+            return wanted
+    return next(iter(content), "")
+
+
 def _json_schema(content: dict) -> dict | None:
-    """The application/json schema out of an OpenAPI content map (falls back to any media type)."""
-    content = content or {}
-    media = content.get("application/json") or (next(iter(content.values()), {}) if content else {})
+    """The preferred media type's schema out of an OpenAPI content map."""
+    media = (content or {}).get(_preferred_media(content or {}))
     return media.get("schema") if isinstance(media, dict) else None
 
 def _request_media_type(op: dict) -> str:
-    """Which media type the request body is actually sent as. We render JSON examples and
-    `requests(json=...)` sends JSON, so an endpoint expecting multipart/form-data or
-    application/octet-stream needs to SAY so — otherwise the agent hands the user a JSON body for
-    an upload endpoint and the call fails on content type, not on content."""
+    """Which media type the request body is actually sent as. An upload or form endpoint sent JSON
+    fails on content type, not on content, so this decides how `encode_body` builds the request."""
     body = _deref(op.get("requestBody") or {}) or {}
     content = body.get("content") or {}
     if content:
-        return "application/json" if "application/json" in content else next(iter(content))
+        return _preferred_media(content)
     # Swagger 2.0: `consumes` at operation level (falls back to the document's, applied by caller)
     consumes = op.get("consumes") or []
-    if consumes:
-        return "application/json" if "application/json" in consumes else consumes[0]
-    if any((_deref(p) or {}).get("in") == "formData" for p in (op.get("parameters") or [])):
-        return "application/x-www-form-urlencoded"
-    return ""
+    form = [p for p in (_deref(raw) or {} for raw in (op.get("parameters") or []))
+            if p.get("in") == "formData"]
+    if form:
+        needs_parts = any(p.get("type") == "file" for p in form)
+        return MULTIPART_TYPE if needs_parts or MULTIPART_TYPE in consumes else FORM_TYPE
+    return _preferred_media(dict.fromkeys(consumes))
+
+
+@dataclass
+class FilePart:
+    """A file the user picked. `data` stays out of repr so it can't reach a log or a trace."""
+    name: str
+    data: bytes = field(repr=False)
+    content_type: str = "application/octet-stream"
+
+    def label(self) -> str:
+        return f"<file {self.name!r}, {len(self.data):,} bytes>"
+
+
+def is_binary_schema(schema: Any) -> bool:
+    schema = _deref(schema) or {}
+    return bool(schema.get("type") == "file" or schema.get("format") == "binary"
+                or (schema.get("contentMediaType") and not schema.get("contentEncoding")))
+
+
+def file_fields(schema: Any) -> dict[str, bool]:
+    """Body fields that hold a file -> whether the field accepts several."""
+    out = {}
+    for name, sub in _object_properties(schema or {}).items():
+        sub = _deref(sub) or {}
+        if is_binary_schema(sub):
+            out[name] = False
+        elif sub.get("type") == "array" and is_binary_schema(sub.get("items")):
+            out[name] = True
+    return out
+
+
+def body_mode(content_type: str, schema: Any = None) -> str:
+    """How a request body travels: json | form | multipart | raw, or "" when it isn't supported."""
+    kind = (content_type or JSON_TYPE).split(";")[0].strip().lower()
+    if kind == JSON_TYPE or kind.endswith("+json"):
+        return "json"
+    if kind == FORM_TYPE:
+        return "form"
+    if kind == MULTIPART_TYPE:
+        return "multipart"
+    return "raw" if kind == "application/octet-stream" or is_binary_schema(schema) else ""
+
+
+def _wire_text(value: Any) -> str:
+    if isinstance(value, bool):
+        return "true" if value else "false"
+    if isinstance(value, (dict, list)):
+        return json.dumps(value, ensure_ascii=False)
+    return "" if value is None else str(value)
+
+
+def _deep_pairs(name: str, value: Any) -> list[tuple[str, str]]:
+    """`deepObject` style: `created[gte]=1`, `expand[0]=customer`."""
+    if isinstance(value, dict):
+        return [pair for key, item in value.items() for pair in _deep_pairs(f"{name}[{key}]", item)]
+    if isinstance(value, (list, tuple)):
+        return [pair for index, item in enumerate(value)
+                for pair in _deep_pairs(f"{name}[{index}]", item)]
+    return [(name, _wire_text(value))]
+
+
+def _form_pairs(body: dict, encoding: dict | None = None) -> list[tuple[str, str]]:
+    """Form fields in wire form. `deepObject` (most Stripe writes) nests as `metadata[key]=value`;
+    a list repeats its field unless the spec says otherwise; any other object is sent as JSON."""
+    pairs: list[tuple[str, str]] = []
+    for name, value in body.items():
+        rule = (encoding or {}).get(name) or {}
+        if rule.get("style") == "deepObject":
+            pairs += _deep_pairs(name, value)
+        elif isinstance(value, list):
+            if rule.get("explode", True):
+                pairs += [(name, _wire_text(item)) for item in value]
+            else:
+                pairs.append((name, ",".join(_wire_text(item) for item in value)))
+        else:
+            pairs.append((name, _wire_text(value)))
+    return pairs
+
+
+def encode_body(content_type: str, body: Any, files: dict[str, list[FilePart]] | None = None,
+                encoding: dict | None = None, schema: Any = None) -> dict | None:
+    """Arguments for `requests` for a non-JSON body, or None when the body is ordinary JSON."""
+    mode = body_mode(content_type, schema)
+    if mode == "form":
+        return {"data": _form_pairs(body or {}, encoding)}
+    if mode == "raw":
+        part = next((p for parts in (files or {}).values() for p in parts), None)
+        return {"data": part.data if part else b""}
+    if mode == "multipart":
+        # Text parts go first: Box rejects an upload whose `attributes` arrive after the file.
+        parts: list[tuple] = []
+        for name, value in _form_pairs(body or {}, encoding):
+            kind = ((encoding or {}).get(name) or {}).get("contentType")
+            parts.append((name, (None, value, kind) if kind else (None, value)))
+        for name, chosen in (files or {}).items():
+            parts += [(name, (p.name, p.data, p.content_type)) for p in chosen]
+        return {"files": parts}
+    return None
 
 def _op_request_schema(op: dict) -> dict | None:
     """The request-body schema, from EITHER OpenAPI 3 (`requestBody.content`) or Swagger 2.0, where
@@ -522,6 +835,8 @@ def _plain(text: str, limit: int = 200) -> str:
     reaches a prompt as readable prose. The flattening matters as much as the length cap: truncating
     raw doc text tends to slice through a link and leave a dangling URL fragment as the 'answer'."""
     text = re.sub(r"<!--.*?-->", " ", text or "", flags=re.S)   # doc-tool directives, not content
+    # Page markup such as `<Message warning>` or `<br>`. A lower-case `<placeholder>` is content, so it stays.
+    text = re.sub(r"</?(?:[A-Z]\w*|br|p|b|i|em|strong|ul|ol|li|code|div|span|a)(?:\s[^<>]*)?/?>", " ", text)
     text = re.sub(r"\[([^\]]+)\]\([^)]*\)", r"\1", text)
     text = " ".join(text.split())
     return text[:limit].rstrip() + ("..." if len(text) > limit else "")
@@ -540,11 +855,27 @@ def _params_list(raw) -> list[dict]:
             continue
         if p.get("in") in ("body", "formData"):
             continue          # Swagger 2.0 request body — carried as a schema by _op_request_schema
-        sch = _deref(p.get("schema") or {})
+        if p.get("in") == "header" and p["name"].lower() == "content-type":
+            continue          # follows from the request body; OpenAPI says to ignore it here
+        as_json = "schema" not in p and bool(p.get("content"))
+        sch = _deref(p.get("schema") or (_json_schema(p["content"]) if as_json else None) or {}) or {}
+        choices = sch.get("anyOf") or sch.get("oneOf") or []
+        if len(choices) == 1:          # what is left of "X or null"
+            sch = {**(_deref(choices[0]) or {}), **sch}
         t = sch.get("type") or p.get("type") or ""
         items = _deref(sch.get("items") or p.get("items") or {})
         if t == "array" and items.get("type"):
             t = f"array of {items['type']}"       # "array" alone doesn't say what to put in it
+        # OpenAPI 3: `explode` defaults to true only for style=form. Swagger 2 has neither keyword; it
+        # uses `collectionFormat`, whose default (csv) is the opposite: one comma-joined value.
+        style, explode = p.get("style", "form"), p.get("explode")
+        if explode is None:
+            explode = style == "form"
+        if "schema" not in p and "content" not in p and p.get("type") == "array":
+            style, explode = {
+                "multi": ("form", True), "ssv": ("spaceDelimited", False),
+                "tsv": ("tabDelimited", False), "pipes": ("pipeDelimited", False),
+            }.get(p.get("collectionFormat"), ("form", False))
         out.append({
             "name": p.get("name", ""),
             "in": p.get("in", ""),
@@ -564,10 +895,101 @@ def _params_list(raw) -> list[dict]:
             # How a MULTI-VALUE param is written on the wire. OpenAPI's default (style=form,
             # explode=true) means `?tags=a&tags=b`; explode=false means `?tags=a,b`. Same data,
             # different string - and the user is the one typing it, so they need to be told which.
-            "explode": p.get("explode", True) if t.startswith("array") else None,
-            "style": p.get("style", "form") if t.startswith("array") else None,
+            "explode": explode if t.startswith("array") or t == "object" else None,
+            "style": style if t.startswith("array") or t == "object" or style == "deepObject" else None,
+            "json": as_json,       # `content: application/json`: the value itself is JSON text
         })
     return out
+
+
+_LIST_SEPARATORS = {"spaceDelimited": " ", "pipeDelimited": "|", "tabDelimited": "\t"}
+
+
+def list_separator(param: dict) -> str:
+    return _LIST_SEPARATORS.get(param.get("style") or "", ",")
+
+
+def param_input_text(value: Any) -> str:
+    """Render a documented default/example as editable text, in wire form rather than Python repr.
+
+    `str(["id", "type"])` is a string that looks like data, so it was sent verbatim.
+    `parse_param_input` is the inverse for query arrays.
+    """
+    if value is None:
+        return ""
+    if isinstance(value, bool):
+        return "true" if value else "false"
+    if isinstance(value, (list, tuple)):
+        items = [param_input_text(item) for item in value]
+        if any("," in item for item in items):
+            return json.dumps(items, ensure_ascii=False)
+        return ",".join(items)
+    return str(value)
+
+
+def takes_object(param: dict[str, Any]) -> bool:
+    """A query parameter whose value can be a JSON object."""
+    kind = str(param.get("type") or "")
+    return param.get("in") == "query" and not kind.startswith("array") and (
+        kind == "object" or param.get("style") == "deepObject" or bool(param.get("json")))
+
+
+def parse_param_input(param: dict[str, Any], text: str) -> Any:
+    """Split a query array's text into a list so `encode_query` can apply its documented style.
+
+    Items are comma-separated; a JSON array is also accepted, for items that contain commas. A filter
+    object (`created[gte]=...`) is typed as JSON. Everything else, including blank text, is returned
+    unchanged.
+    """
+    if takes_object(param) and text.strip().startswith(("{", "[")):
+        try:
+            return json.loads(text)
+        except json.JSONDecodeError as exc:
+            raise ValueError(f"`{param['name']}` is not valid JSON: {exc}") from exc
+    if param.get("in") != "query" or not str(param.get("type") or "").startswith("array"):
+        return text
+    items: list[Any] | None = None
+    if text.strip().startswith("["):
+        try:
+            items = json.loads(text)
+        except json.JSONDecodeError:
+            pass  # not JSON after all; treat it as ordinary comma-separated text
+    if items is None:
+        items = text.split(",")
+    values = [param_input_text(item).strip() for item in items]
+    # "" (not []) when nothing was entered, so required-parameter validation still fires.
+    return [value for value in values if value] or ""
+
+
+def encode_query(params: list[dict], values: dict[str, Any]) -> str:
+    """The query string, with each list written in the style the spec documents for it."""
+    by_name = {p["name"]: p for p in params if p.get("in") == "query"}
+    pairs = []
+    for name, value in values.items():
+        param = by_name.get(name) or {}
+        if param.get("json") and not isinstance(value, str):
+            value = json.dumps(value, ensure_ascii=False)
+        elif param.get("style") == "deepObject" and isinstance(value, (dict, list, tuple)):
+            pairs += _deep_pairs(name, value)
+            continue
+        elif isinstance(value, dict):
+            if param.get("explode") is not False:
+                pairs += [(key, _wire_text(item)) for key, item in value.items()]
+                continue
+            value = ",".join(f"{key},{_wire_text(item)}" for key, item in value.items())
+        elif isinstance(value, (list, tuple)):
+            if param.get("explode", True) and str(param.get("type") or "array").startswith("array"):
+                pairs += [(name, item) for item in value]
+                continue
+            value = list_separator(param).join(str(item) for item in value)
+        pairs.append((name, value))
+    return urlencode(pairs, quote_via=quote)
+
+
+def url_path(path: str) -> str:
+    """The part of a documented path that is sent. Box tells operations apart with a `#fragment`
+    (`/shared_items#folders`), which no server receives; left in, it would swallow the query."""
+    return path.split("#", 1)[0]
 
 
 def parameter_format(param: dict) -> str:
@@ -680,7 +1102,8 @@ def credential_options(scheme_names: list[str]) -> list[dict]:
                 template="Basic {{TOKEN}}",
                 label="HTTP Basic credential",
                 input_label="HTTP Basic credential",
-                help="Paste the Base64-encoded `username:password` value.",
+                help="Enter `username:password`; the app encodes it for you. An already encoded Base64 "
+                     "value works too. Some APIs use an ID and a key instead, such as `id:key`.",
             )
         else:
             detail = f"{auth_type or 'unknown'}"
@@ -691,6 +1114,11 @@ def credential_options(scheme_names: list[str]) -> list[dict]:
                 label=f"{name} (unsupported: {detail})",
                 help="This authentication scheme cannot be safely constructed by the call builder.",
             )
+        if option["kind"] == "header" and auth_type == "apiKey" and param.lower() == "authorization":
+            option["help"] += (" Paste the whole value, including any prefix the API asks for, such as "
+                               "`Token token=...`.")
+        if option["supported"] and scheme.get("desc"):
+            option["help"] += f" The spec adds: {scheme['desc']}"
         options.append(option)
     return options
 
@@ -715,16 +1143,20 @@ def auth_instructions(method: str, path: str) -> str:
     if not names:
         return ""
     rendered = []
-    for option in credential_options(names):
+
+    def describe(option: dict) -> str:
         if not option["supported"]:
-            rendered.append(option["label"])
-            continue
+            return option["label"]
         shown = option["template"].replace("{{TOKEN}}", "<credential>")
         if option["kind"] == "header":
             placement = f"header `{option['parameter']}: {shown}`"
         else:
             placement = f"{option['kind']} `{option['parameter']}=<credential>`"
-        rendered.append(f"{option['label']} via {placement}")
+        chosen = " (your choice, not in the spec)" if option["name"] == CHOSEN_SCHEME else ""
+        return f"{option['label']}{chosen} via {placement}"
+
+    for group in auth_alternatives(method, path):
+        rendered.append(" together with ".join(describe(o) for o in credential_options(group)))
     return "Accepted authentication: " + "; or ".join(rendered) + "."
 
 def _doc_scopes(text: str) -> list[str]:
@@ -778,6 +1210,82 @@ def _op_security(op: dict, root_security=None) -> tuple[list[str], list[str]]:
     return scopes, schemes
 
 
+def _auth_requirements(op: dict, root_security=None) -> tuple[list[list[str]], bool]:
+    """(alternatives, optional). Schemes inside ONE requirement are needed TOGETHER (an API key and an
+    app key); separate requirements are alternatives; an empty one means login is optional."""
+    reqs = op.get("security")
+    if reqs is None:
+        reqs = root_security or []
+    out: list[list[str]] = []
+    for req in reqs or []:
+        names = list(req or {})
+        places = [(o["kind"], o["parameter"].lower()) for o in credential_options(names)]
+        # Two schemes that use the same header can't be sent together, so the spec meant "either".
+        for group in ([names] if len(set(places)) == len(places) else [[n] for n in names]):
+            if group and group not in out:
+                out.append(group)
+    return out, any(not req for req in reqs or []) and bool(out)
+
+
+def auth_alternatives(method: str, path: str) -> list[list[str]]:
+    """Each way to log in to this endpoint, as the scheme names it needs together."""
+    info = ENDPOINT_SCHEMAS.get((method.upper(), path)) or {}
+    return info.get("auth_requirements") or [[n] for n in info.get("auth_schemes") or []]
+
+
+def auth_choices(method: str, path: str) -> list[str]:
+    """One scheme name per alternative, for a login-method picker."""
+    return list(dict.fromkeys(names[0] for names in auth_alternatives(method, path)))
+
+
+def auth_companions(method: str, path: str, scheme: str) -> list[str]:
+    """Other credentials that must be sent along with `scheme`."""
+    fits = [names for names in auth_alternatives(method, path) if scheme in names]
+    return [n for n in min(fits, key=len) if n != scheme] if fits else []
+
+
+CHOSEN_SCHEME = "your choice, not in the spec"
+
+
+def set_login_method(spec: ApiSpec, kind: str, parameter: str = "") -> None:
+    """Apply a login method the USER chose, for specs that document none (GitHub's is one). `kind` is
+    bearer | basic | header | "" (none). Endpoints the spec marks as public are left alone."""
+    AUTH_SCHEMES.pop(CHOSEN_SCHEME, None)
+    if kind:
+        AUTH_SCHEMES[CHOSEN_SCHEME] = {
+            "type": "apiKey" if kind == "header" else "http", "scheme": "" if kind == "header" else kind,
+            "in": "header" if kind == "header" else "", "param": parameter,
+            "token_url": "", "authorization_url": "", "desc": "",
+        }
+    for endpoint in spec.endpoints:
+        info = ENDPOINT_SCHEMAS.setdefault((endpoint.method.upper(), endpoint.path), {})
+        if info.get("security_explicit_none") or info.get("auth_schemes") not in ([], None, [CHOSEN_SCHEME]):
+            continue
+        info["auth_schemes"] = [CHOSEN_SCHEME] if kind else []
+        info["auth_requirements"] = [[CHOSEN_SCHEME]] if kind else []
+
+
+_CREDENTIAL_PARAMS = {"authorization", "token", "access_token", "api_key", "apikey"}
+
+
+def _mark_credential_params(params: list[dict], schemes: list[str]) -> None:
+    """Some specs (Slack's) also list the credential as an ordinary required parameter. The saved
+    credential covers it, so nobody should have to type a secret into a visible field."""
+    placed = {(o["kind"], o["parameter"].lower()) for o in credential_options(schemes) if o["supported"]}
+    for param in params:
+        name = param["name"].lower()
+        if placed and param["in"] in ("header", "query", "cookie") and (
+                (param["in"], name) in placed or name in _CREDENTIAL_PARAMS):
+            param.update(required=False, credential=True,
+                         desc="Leave blank: the saved credential is sent for you. " + param["desc"])
+
+
+def incomplete_address(url: str) -> bool:
+    """True when a spec's address can't be called as written: a relative path, or a blank such as
+    `https://{your-company}.example.com`."""
+    return not re.match(r"https?://[^/{}]+(?:/[^{}]*)?$", url or "", re.I)
+
+
 def _server_url(servers, spec_source: str = "") -> tuple[str, str]:
     """Resolve an OpenAPI `servers[]` entry to an absolute URL.
 
@@ -818,7 +1326,10 @@ def endpoint_base_url(method: str, path: str, default: str = "") -> str:
             f"variable has no documented default. The host cannot be determined from the spec, "
             f"so this call is refused rather than sent to a guessed host."
         )
-    return info.get("server") or default
+    server = info.get("server") or ""
+    if server and not server.startswith("http") and default.startswith("http"):
+        server = urljoin(default, server)       # relative to the address the user gave
+    return server or default
 
 
 def _parameter_any_of_groups(description: str, params: list[dict]) -> list[dict]:
@@ -863,6 +1374,8 @@ def _example_from_schema(schema: dict, _depth: int = 0) -> object:
             val = _example_from_schema(sub, _depth + 1)
             if isinstance(val, dict):
                 merged.update(val)
+        for name, sub in (schema.get("properties") or {}).items():
+            merged[name] = _example_from_schema(sub, _depth + 1)
         if merged:
             return merged
     for key in ("oneOf", "anyOf"):                # pick the first alternative
@@ -888,7 +1401,26 @@ def _example_from_schema(schema: dict, _depth: int = 0) -> object:
 _PROFILE = provider.context_profile()
 TREE_BUDGET_SINGLE = _PROFILE["tree_single"]   # one endpoint in focus — room for the whole tree
 TREE_BUDGET_MULTI = _PROFILE["tree_multi"]     # per endpoint in a multi-candidate listing
+NOTES_BUDGET_SINGLE = _PROFILE["notes_single"]
+NOTES_BUDGET_MULTI = _PROFILE["notes_multi"]
 TREE_MAX_DEPTH = 12          # deepest real nesting seen is 6; this only stops pathological specs
+
+# Every prompt that carries spec text includes this, so a cut is reported in words a user understands.
+SHORTENED_RULE = (
+    "If any part above or below says it was shortened or TRUNCATED, tell the user in plain words that "
+    "you saw a shortened version, for example: \"Shortened here. Ask about this endpoint by name for "
+    "full details.\" Never copy the marker itself. "
+)
+
+
+def shorten_notes(notes: str, limit: int, single: bool = False) -> str:
+    """Operation notes cut to `limit`, always saying so and where the rest is."""
+    if len(notes) <= limit:
+        return notes
+    rest = ("The rest is in the API's own documentation." if single
+            else "Ask about this endpoint by name for full details.")
+    return f"{notes[:limit].rstrip()} … (Shortened here. {rest})"
+
 
 def _schema_tree(schema: dict, budget: int, max_depth: int = TREE_MAX_DEPTH) -> tuple[list[str], dict]:
     """Render a schema as an indented `field (type)` tree, ALL levels deep — not one layer.
@@ -922,16 +1454,23 @@ def _schema_tree(schema: dict, budget: int, max_depth: int = TREE_MAX_DEPTH) -> 
             return
         chain = chain + (name,) if name else chain
 
-        for key in ("allOf", "oneOf", "anyOf"):     # composed schemas: walk the merged/first shape
-            if node.get(key):
-                if key == "allOf":
-                    merged: dict = {"type": "object", "properties": {}}
-                    for sub in node[key]:
-                        merged["properties"].update(_object_properties(sub))
-                    node = merged
-                else:
-                    node = _deref(node[key][0]) or {}
-                break
+        parts = [*(node.get("allOf") or []), *(node.get("oneOf") or node.get("anyOf") or [])[:1]]
+        if parts:                       # composed schemas: walk the merged/first shape
+            names = [p["$ref"].rsplit("/", 1)[-1] for p in parts if isinstance(p, dict) and "$ref" in p]
+            again = next((n for n in names if n in chain), "")
+            if again:
+                meta["total"] += 1
+                if again not in meta["cycles"]:
+                    meta["cycles"].append(again)
+                _emit(depth, f"{label} (recurses into {again} — not expanded again)")
+                return
+            chain += tuple(names)
+            merged = _object_properties(node)
+            if merged:
+                node = {"type": "object", "properties": merged, "required": _object_required(node)}
+            else:                       # not an object: `allOf: [{type: string}]`
+                first = _deref(parts[0]) or {}
+                node = {**first, **{k: v for k, v in node.items() if k not in ("allOf", "oneOf", "anyOf")}}
 
         t = node.get("type") or ("object" if node.get("properties") else "?")
         if label:
@@ -1020,10 +1559,13 @@ def _apply_context_profile() -> None:
     for DeepSeek's 1M would silently overflow the 8k local model — precisely the unannounced
     starvation this project exists to prevent."""
     global _PROFILE, TREE_BUDGET_SINGLE, TREE_BUDGET_MULTI, MODEL_PROMPT_CHARS
+    global NOTES_BUDGET_SINGLE, NOTES_BUDGET_MULTI
     _PROFILE = provider.context_profile()
     TREE_BUDGET_SINGLE = _PROFILE["tree_single"]
     TREE_BUDGET_MULTI = _PROFILE["tree_multi"]
     MODEL_PROMPT_CHARS = _PROFILE["prompt_chars"]
+    NOTES_BUDGET_SINGLE = _PROFILE["notes_single"]
+    NOTES_BUDGET_MULTI = _PROFILE["notes_multi"]
 
 
 def response_tree(method: str, path: str, budget: int | None = None) -> str:
@@ -1117,6 +1659,84 @@ def _is_followup(user_text: str, focus: "Endpoint | None" = None) -> bool:
     return (len(user_text.split()) <= 12 and "endpoints" not in lower
             and any(a in lower for a in ENDPOINT_ATTRS))
 
+_VERB_ALTS = r"call|execute|send|run|hit|test|try|fire|invoke|submit"
+_QUESTION_START = re.compile(
+    r"^\W*(?:(?:ok|okay|so|and|but|hey|hi|well)\W+)*(?:how|what|what's|whats|why|which|when|where|who|"
+    r"does|do i|do you|did|is|are|was|were|should|(?:can|could|would|may) (?:i|we)|explain|describe|"
+    r"tell me|show|list)\b", re.I)
+_CALL_COMMAND = re.compile(
+    rf"\b(?:{_VERB_ALTS})\b\s*(?:$|[:.!]|(?:it|this|that|these|the|an?|now|again|out|my)\b)"
+    r"|\bmake\s+(?:it|this|that|the|an?|my)\s+(?:\w+\s+){0,3}(?:call|request)\b"
+    r"|\buse (?:this|that) endpoint\b|\blive call\b", re.I | re.M)
+_GO_AHEAD = re.compile(
+    r"^\W*(?:(?:yes|yep|yeah|ok|okay|sure|please|alright|great)\W+)*(?:please\s+)?"
+    r"(?:(?:let's\s+)?do (?:it|that|this)|go ahead|go for it|proceed)\W*(?:please|now|then)?\W*$", re.I)
+_WRITE_COMMAND = re.compile(
+    r"^\W*(?:(?:please|now|ok|okay|yes|let's|i want to|i need to|i'd like to|i would like to|"
+    r"(?:can|could|would) you)\W+)*"
+    r"(?:create|add|schedule|register|update|change|modify|edit|set|replace|delete|remove|cancel|"
+    r"upload|rename|move|copy|book|invite)\b", re.I | re.M)
+_COMMAND_FILLER = set((
+    "a an the it this that these those now please ok okay yes yep sure so then i want wanna to need "
+    "would like can could you me my for with using and do make real live actual api endpoint request "
+    "call calls execute send run hit test try fire invoke submit go ahead again out one just let lets "
+    "s d ll there of on in is be use get post put patch delete head options").split())
+
+
+def without_endpoint(text: str, endpoint: "Endpoint | None" = None) -> str:
+    """`text` minus endpoint names (and a description pasted after one), leaving the user's words.
+    `/test/runs` is not a request to test, and "Create folder" copied from a list is not a command."""
+    if endpoint is not None and endpoint.description:
+        text = re.sub(re.escape(endpoint.path) + r"[`*]*\s*[-—–:|]*\s*"
+                      + re.escape(endpoint.description), endpoint.path, text, flags=re.I)
+    return re.sub(r"(?:\b(?:GET|POST|PUT|PATCH|DELETE|HEAD|OPTIONS)\b[\s`*_]{1,4})?"
+                  r"(?:https?://[^\s`]+|(?<![\w.])/[A-Za-z0-9_\-./{}#]+)", " ", text)
+
+
+def _command_words(text: str, endpoint: "Endpoint | None" = None) -> str:
+    """The instruction itself: values the user gave are removed, so a folder called "new test folder"
+    can't read as a request to test something."""
+    text = without_endpoint(text, endpoint)
+    text = re.sub(r"\"[^\"\n]*\"|“[^”\n]*”|(?<!\w)'[^'\n]*'(?!\w)", " ", text)
+    return re.sub(r"\b(?:named|called|titled|labell?ed|name\s*(?:is|=|:)|with (?:the )?(?:name|title))"
+                  r"\b.*", " ", text, flags=re.I)
+
+
+def wants_call(text: str, named: "Endpoint | None", focus: "Endpoint | None") -> bool:
+    """True when the message is an instruction to make a request to an endpoint already identified.
+    Questions never qualify: "how do I call this?" asks for an explanation."""
+    if _QUESTION_START.search(text):
+        return False
+    words = _command_words(text, named or focus)
+    if named is not None:
+        return bool(re.search(rf"\b(?:{_VERB_ALTS})\b", words, re.I)
+                    or _CALL_COMMAND.search(words)
+                    or (named.method.upper() != "GET" and _WRITE_COMMAND.search(words)))
+    if focus is None:
+        return False
+    if _GO_AHEAD.search(words):
+        return True
+    if not _CALL_COMMAND.search(words):
+        return False
+    # "call the endpoint that lists users" describes a different endpoint; "run it" doesn't.
+    points_back = re.search(rf"\b(?:{_VERB_ALTS})\s+(?:it|this|that)\b(?!\s+(?:lists?|gets?|creates?))",
+                            words, re.I)
+    return bool(points_back) or not command_residue(words)
+
+
+def is_bare_call_command(text: str) -> bool:
+    """"test it" with nothing to say what `it` is."""
+    words = _command_words(text)
+    return (not _QUESTION_START.search(text)
+            and bool(_CALL_COMMAND.search(words) or _GO_AHEAD.search(words))
+            and not command_residue(words))
+
+
+def command_residue(text: str) -> list[str]:
+    """Words that carry meaning beyond the instruction itself."""
+    return [w for w in re.findall(r"[a-z0-9]+", text.lower()) if w not in _COMMAND_FILLER]
+
+
 def format_example(e: Endpoint, query: str) -> str:
     """Return a grounded request/response example for endpoint `e` from its stored schema, honoring
     which DIRECTION the query asked about ("payload"/"send" -> request only, "response"/"returns" ->
@@ -1145,7 +1765,7 @@ def format_example(e: Endpoint, query: str) -> str:
             lines.append(f"Documented purpose: {e.description}")
         notes = (ENDPOINT_SCHEMAS.get((e.method.upper(), e.path)) or {}).get("notes")
         if notes:
-            lines.append(f"Documented behavior: {notes}")
+            lines.append("Documented behavior: " + shorten_notes(notes, NOTES_BUDGET_SINGLE, True))
         if show_req and params:
             lines.append("parameters:")
             for p in params:
@@ -1179,17 +1799,11 @@ def _object_properties(schema: dict, _depth: int = 0) -> dict:
     schema = _deref(schema)
     if not isinstance(schema, dict) or _depth > 5:
         return {}
-    if "properties" in schema:
-        return schema["properties"]
-    if schema.get("allOf"):
-        merged: dict = {}
-        for sub in schema["allOf"]:
-            merged.update(_object_properties(sub, _depth + 1))
-        return merged
-    for key in ("oneOf", "anyOf"):
-        if schema.get(key):
-            return _object_properties(schema[key][0], _depth + 1)
-    return {}
+    merged: dict = {}      # a schema can have its own properties AND fragments; keep both
+    for sub in [*(schema.get("allOf") or []), *(schema.get("oneOf") or schema.get("anyOf") or [])[:1]]:
+        merged.update(_object_properties(sub, _depth + 1))
+    merged.update(schema.get("properties") or {})
+    return merged
 
 def _object_required(schema: dict, _depth: int = 0) -> list[str]:
     """Top-level required field names of an object schema, merging allOf and the first oneOf/anyOf
@@ -1209,6 +1823,47 @@ def _object_required(schema: dict, _depth: int = 0) -> list[str]:
             seen.add(r)
             out.append(r)
     return out
+
+def body_notes(schema: Any) -> list[dict[str, Any]]:
+    """Every body field with the spec's own explanation of it, nested ones included
+    (`parent.id`, `items[].price`). Read-only fields are left out: they can't be sent."""
+    out: list[dict[str, Any]] = []
+
+    def walk(node: Any, prefix: str, depth: int, needed: bool) -> None:
+        required = set(_object_required(node))
+        for name, raw in _object_properties(node).items():
+            sub = _deref(raw) or {}
+            if not isinstance(sub, dict) or sub.get("readOnly"):
+                continue
+            # The text often sits on the shared fragment (`allOf: [{$ref: ...}]`), not on the field.
+            parts = [sub, *(_deref(p) or {} for k in ("allOf", "oneOf", "anyOf") for p in sub.get(k) or [])]
+            first = lambda key: next((p[key] for p in parts if p.get(key) not in (None, "")), None)
+            path, is_needed = f"{prefix}{name}", needed and name in required
+            children = _object_properties(sub)
+            kind = first("type") or ("object" if children else "")
+            out.append({"field": path, "type": kind, "required": is_needed,
+                        "note": _plain(str(first("description") or ""), 600),
+                        "sample": None if kind in ("object", "array") else first("example"),
+                        "choices": first("enum") or []})
+            if depth < 4:
+                if children:
+                    walk(sub, f"{path}.", depth + 1, is_needed)
+                elif kind == "array":
+                    walk(sub.get("items") or {}, f"{path}[].", depth + 1, is_needed)
+
+    walk(schema or {}, "", 0, True)
+    return out
+
+
+def describe_field(note: str = "", sample: Any = None, choices: Any = None) -> str:
+    """The spec's note, choices and sample as one line, or "" when it documents none."""
+    bits = [note if note.endswith((".", "!", "?")) else f"{note}."] if note else []
+    if choices:
+        bits.append("One of: " + ", ".join(f"`{c}`" for c in choices[:8]) + (", ..." if len(choices) > 8 else "."))
+    if sample is not None:
+        bits.append(f"Example: `{param_input_text(sample)}`.")
+    return " ".join(bits)
+
 
 def _coerce(val: str, t: str):
     """Coerce a user's string input to the JSON type the schema declares, so a request body carries
@@ -1275,9 +1930,11 @@ def _param_line(p: dict) -> str:
     # Constraints the server enforces; omitting them turns a documented 422 into a surprise.
     for k, v in (p.get("limits") or {}).items():
         bits.append(f"{k}={v}")
-    if p.get("explode") is not None:
+    if p.get("style") == "deepObject":
+        bits.append(f"written as ?{p['name']}[key]=value")
+    elif p.get("explode") is not None and str(p["type"]).startswith("array"):
         bits.append(f"repeat the param: ?{p['name']}=a&{p['name']}=b" if p["explode"]
-                    else f"comma-separated: ?{p['name']}=a,b")
+                    else f"one value: ?{p['name']}=a{list_separator(p)}b")
     head = f"  - {p['name']} ({', '.join(bits)})"
     desc = f": {p['desc']}" if p.get("desc") else ""
     ex = f" [example: {p['example']}]" if p.get("example") is not None else ""
@@ -1327,8 +1984,7 @@ def endpoint_listing(
         else:
             body_tail = "  [no request body]"
         if ctype and ctype != "application/json":
-            body_tail += (f"  [!] this endpoint expects {ctype}, NOT JSON - a JSON body will be "
-                          f"rejected on content type")
+            body_tail += f"  [!] the body must be sent as {ctype}; plain JSON would be rejected"
         if info.get("deprecated"):
             body_tail = "  [!] DEPRECATED endpoint - the spec marks it for removal" + body_tail
         sc = endpoint_scopes(e.method, e.path)
@@ -1339,7 +1995,7 @@ def endpoint_listing(
             scope_tail = f"  [oauth scopes: {', '.join(sc)}]{auth_tail}"
         elif auth:
             # Scheme names but no granular scopes - say which auth works rather than "none documented".
-            scope_tail = (f"  [auth: {' or '.join(auth)} (the spec lists no granular OAuth scopes "
+            scope_tail = (f"  [auth: {' or '.join(' + '.join(g) for g in auth_alternatives(e.method, e.path))} (the spec lists no granular OAuth scopes "
                           f"for this endpoint)]")
         else:
             scope_tail = ""
@@ -1359,12 +2015,10 @@ def endpoint_listing(
         if param_detail or include_notes:
             notes = (ENDPOINT_SCHEMAS.get((e.method.upper(), e.path)) or {}).get("notes")
             if notes:
-                # Multi-candidate discovery needs operation semantics ("creates a new booking") but
-                # cannot afford eight full prose blocks in an 8k context. Single-endpoint detail keeps
-                # the existing full captured note; discovery gets a compact, explicitly documented one.
-                shown_notes = notes if param_detail or len(notes) <= 260 else (
-                    notes[:260].rstrip() + " ... [endpoint notes truncated]"
-                )
+                # Multi-candidate discovery needs operation semantics ("creates a new booking") but the
+                # local model cannot afford several full prose blocks, so the budget follows the model.
+                shown_notes = shorten_notes(
+                    notes, NOTES_BUDGET_SINGLE if param_detail else NOTES_BUDGET_MULTI, param_detail)
                 lines.append(f"notes from the docs: {shown_notes}")
             if params:
                 lines.append("parameters:")
@@ -1376,7 +2030,7 @@ def endpoint_listing(
 # "use GET on the events endpoint" deliberately does not match.
 _MENTION_RE = re.compile(
     r"\b(GET|POST|PUT|PATCH|DELETE|HEAD|OPTIONS)\b[\s`*_]{1,4}"
-    r"((?:https?://[^\s`*)\],]+)?/[A-Za-z0-9_\-./{}]*)"
+    r"((?:https?://[^\s`*)\],]+)?/[A-Za-z0-9_\-./{}#]*)"
 )
 
 def _norm_path(p: str, base_url: str = "") -> str:
@@ -1384,7 +2038,8 @@ def _norm_path(p: str, base_url: str = "") -> str:
     ({uuid} and {id} are the same slot), no trailing slash or markdown punctuation."""
     p = (p or "").strip().strip("`*_\"'")
     if p.startswith("http"):
-        p = urlparse(p).path
+        parts = urlparse(p)
+        p = parts.path + (f"#{parts.fragment}" if parts.fragment else "")
     if base_url:
         bp = urlparse(base_url).path.rstrip("/")
         if bp and p.startswith(bp):
@@ -1392,7 +2047,7 @@ def _norm_path(p: str, base_url: str = "") -> str:
     # Collapse templates BEFORE trimming punctuation: a path legitimately ends in '}', so stripping
     # first turns "/event_types/{id}" into "/event_types/{id" and it stops matching "{uuid}".
     p = re.sub(r"\{[^}]*\}", "{}", p)
-    p = p.rstrip(".,;:!?)]`*_\"'")
+    p = p.rstrip(".,;:!?)]`*_\"'#")
     return p.rstrip("/") or "/"
 
 def _path_template_matches(template: str, candidate: str) -> bool:
@@ -1405,6 +2060,10 @@ def _path_template_matches(template: str, candidate: str) -> bool:
     candidate = _norm_path(candidate)
     if template == candidate:
         return True
+    template, _, tfragment = template.partition("#")
+    candidate, _, cfragment = candidate.partition("#")
+    if tfragment != cfragment:      # `/shared_items#folders` is a different operation
+        return False
     tparts = [s for s in template.strip("/").split("/") if s]
     cparts = [s for s in candidate.strip("/").split("/") if s]
     if len(tparts) != len(cparts):
@@ -1468,7 +2127,7 @@ def grounded_answer_text(prompt: str, spec: "ApiSpec") -> tuple[str, str]:
     Keeping this separate from terminal rendering lets the Streamlit UI use the exact same
     grounding check without redirecting stdout or scraping console text.
     """
-    answer = llm.invoke(_fit_prompt(prompt)).content
+    answer = ask_model(prompt)
     return answer, verify_endpoint_mentions(answer, spec)
 
 def grounded_answer(prompt: str, spec: "ApiSpec") -> None:
@@ -1486,12 +2145,15 @@ def parse_openapi(spec_source: str) -> ApiSpec:
     global _SPEC_ROOT
     spec = _load_spec(spec_source)
     ENDPOINT_SCHEMAS.clear()
+    _normalise_schemas(spec)
     _SPEC_ROOT = spec if isinstance(spec, dict) else {}   # must be set before any _deref() below
 
     # base_url — OpenAPI 3 uses servers[]; Swagger 2 uses host + basePath
     servers = spec.get("servers")
     if servers:
-        base_url = servers[0].get("url", "")
+        # Fills in documented defaults. A blank without one stays visible, so the user is asked for it.
+        resolved, template = _server_url(servers, spec_source)
+        base_url = resolved or template
     else:
         host, base_path = spec.get("host", ""), spec.get("basePath", "")
         scheme = (spec.get("schemes") or ["https"])[0]
@@ -1531,7 +2193,8 @@ def parse_openapi(spec_source: str) -> ApiSpec:
             # the RAG index, where prose would bloat both - and the prose is kept here for
             # single-endpoint answers.
             prose = (op.get("description") or "").strip()
-            notes = _plain(prose, 400) if prose and prose != desc else ""
+            # Kept (almost) whole: every cut happens when it is shown, where it can be announced.
+            notes = _plain(prose, 20_000) if prose and prose != desc else ""
             params, seen = [], set()
             for p in _params_list(shared) + _params_list(op.get("parameters")):
                 key = (p["name"], p["in"])
@@ -1539,6 +2202,8 @@ def parse_openapi(spec_source: str) -> ApiSpec:
                     seen.add(key)
                     params.append(p)
             scopes, auth_schemes = _op_security(op, spec.get("security"))
+            requirements, auth_optional = _auth_requirements(op, spec.get("security"))
+            _mark_credential_params(params, auth_schemes)
             # Server override, operation level first, then path-item level (OpenAPI allows both).
             op_server, op_server_template = _server_url(
                 op.get("servers") or (ops.get("servers") if isinstance(ops, dict) else None),
@@ -1548,13 +2213,17 @@ def parse_openapi(spec_source: str) -> ApiSpec:
             if not media and _op_request_schema(op) is not None:
                 # Swagger 2.0 falls back to the document-level `consumes`
                 doc_consumes = spec.get("consumes") or []
-                media = ("application/json" if "application/json" in doc_consumes
-                         else (doc_consumes[0] if doc_consumes else ""))
+                media = _preferred_media(dict.fromkeys(doc_consumes))
+            request = _op_request_schema(op)
+            if request is None and media and op.get("requestBody") and method.lower() not in ("get", "head"):
+                request = {}        # a body is documented, its fields aren't: say so, not "no body"
             ENDPOINT_SCHEMAS[(method.upper(), path)] = {
-                "request": _op_request_schema(op),
+                "request": request,
                 "response": _op_response_schema(op),
                 "scopes": scopes,
                 "auth_schemes": auth_schemes,
+                "auth_requirements": requirements,
+                "auth_optional": auth_optional,
                 # Per-operation host. Empty means "use the spec's base_url"; a template means the
                 # host is only knowable at runtime, and the call must be refused, not guessed.
                 "server": op_server,
@@ -1566,11 +2235,14 @@ def parse_openapi(spec_source: str) -> ApiSpec:
                 "param_any_of": _parameter_any_of_groups(prose, params),
                 "notes": notes,
                 "content_type": media,
+                # Per-field form rules (`deepObject`, `explode`, a part's own content type).
+                "encoding": (((_deref(op.get("requestBody") or {}) or {}).get("content") or {})
+                             .get(media) or {}).get("encoding") or {},
                 "deprecated": bool(op.get("deprecated", False)),
                 # Whether the body itself is mandatory, as opposed to which FIELDS in it are.
                 # A body can be required while marking no field required, and vice versa.
                 "body_required": bool((_deref(op.get("requestBody") or {}) or {}).get("required")
-                                      or any((_deref(p) or {}).get("in") == "body"
+                                      or any((_deref(p) or {}).get("in") in ("body", "formData")
                                              and (_deref(p) or {}).get("required")
                                              for p in (op.get("parameters") or []))),
             }
@@ -1753,7 +2425,12 @@ def onboard(
     pages = crawl(url)
     report(78, f"Read {len(pages)} documentation page(s)")
     report(84, "Extracting endpoints from documented method/path evidence")
-    spec = extract_from_pages(pages)
+    try:
+        spec = extract_from_pages(pages)
+    except provider.BackendSwitched as switched:
+        print(f"[!] {switched}")
+        report(84, "Model changed; extracting again with the local model")
+        spec = extract_from_pages(pages)     # re-chunked for the smaller context
     report(96, f"Extracted {len(spec.endpoints)} endpoint claim(s) from prose")
     report(100, "Onboarding complete")
     return spec
@@ -1843,7 +2520,7 @@ def _query_methods(query: str) -> tuple[list[str], bool]:
     """Infer the HTTP method(s) a query implies. Returns (methods, explicit): `explicit` is True when
     the user literally typed a method token (GET/POST/...), which callers may HARD-filter on; a
     verb-implied method (from _VERB_METHODS) is only a soft hint and must not hard-exclude."""
-    q = _expand_query_aliases(query).lower()
+    q = query.lower()
     explicit = [m for m in _CRUD_METHODS if re.search(rf"\b{m.lower()}\b", q)]
     if explicit:
         return explicit, True
@@ -1858,7 +2535,7 @@ def _exact_path_matches(spec: ApiSpec, query: str) -> list[Endpoint]:
     most specific path. [] if no path was named. This is the high-confidence 'the user named THIS
     endpoint' signal, shared by _find_endpoints and _named_endpoint so a fuzzy keyword hit can never
     masquerade as an explicit name (which would wrongly pre-empt semantic discovery)."""
-    q = _expand_query_aliases(query).lower()
+    q = query.lower()
     # Exact path named in the text, e.g. "GET /meetings/{meetingId}/recordings/analytics_summary".
     exact = [e for e in spec.endpoints if e.path.lower() in q]
     if not exact:
@@ -1874,7 +2551,7 @@ def _exact_path_matches(spec: ApiSpec, query: str) -> list[Endpoint]:
     # (naming the long path also substring-matches its parents).
     matched = {e.path.lower() for e in exact}
     specific = [e for e in exact if not any(
-        other != e.path.lower() and other.startswith(e.path.lower().rstrip("/") + "/")
+        other != e.path.lower() and other.startswith((e.path.lower().rstrip("/") + "/", e.path.lower() + "#"))
         for other in matched)]
     specific.sort(key=lambda e: len(e.path), reverse=True)
     return specific or exact
@@ -1890,7 +2567,7 @@ def _find_endpoints(spec: ApiSpec, query: str, limit: int = 5) -> list[Endpoint]
     #    on substrings so "recording"/"analytics" hit "recordings"/"analytics_summary". A method the
     #    text implies (create->POST, "update"->PATCH/PUT) boosts matching endpoints so the CRUD verb —
     #    which lives in the method, not the path — breaks otherwise-tied segment scores.
-    q = _expand_query_aliases(query).lower()
+    q = query.lower()
     methods, _ = _query_methods(query)
     qwords = [w for w in re.findall(r"[a-z_]+", q) if len(w) >= 4]
     def sig(path: str) -> list[str]:
@@ -1927,21 +2604,167 @@ def _print_step(msg) -> None:
         first = (msg.content or "").splitlines()[0] if msg.content else ""
         print(f"  <- {msg.name}: {first[:120]}")
 
+TURN_STEP_LIMIT = 25     # model calls + tool runs in one terminal turn; LangGraph's own is ~10,000
+
+
 def run_turn(payload, config):
     """Stream the agent (the LangGraph way) so each tool step prints as live progress instead
-    of the terminal sitting silent. Returns (final_state, interrupt_value | None)."""
+    of the terminal sitting silent. Returns (final_state, pending_interrupts).
+
+    If DeepSeek fails, the step that failed is retried once and then moved to Ollama. Resuming with
+    `None` continues from the last checkpoint, so a tool that already ran is never run twice."""
     print("  -> thinking...")
-    interrupt_value = None
-    for update in agent.stream(payload, config, stream_mode="updates"):
-        if "__interrupt__" in update:
-            interrupt_value = update["__interrupt__"][0].value
-            continue
-        for _node, data in update.items():
-            if isinstance(data, dict):
-                for m in data.get("messages", []):
-                    _print_step(m)
-    final = agent.get_state(config).values
-    return final, interrupt_value
+    pending: list = []
+    retried = False
+    config = {**config, "recursion_limit": TURN_STEP_LIMIT}
+    stopped = (f"The agent reached its limit of {TURN_STEP_LIMIT} steps for one message, so it stopped. "
+               "Ask for one smaller thing at a time.")
+    while True:
+        try:
+            for update in agent.stream(payload, config, stream_mode="updates"):
+                if "__interrupt__" in update:
+                    pending += update["__interrupt__"]
+                    continue
+                for _node, data in update.items():
+                    if isinstance(data, dict):
+                        for m in data.get("messages", []):
+                            _print_step(m)
+            state = agent.get_state(config).values
+            last = str(state["messages"][-1].content) if state.get("messages") else ""
+            if last.startswith("Sorry, need more steps"):       # LangGraph's own wording
+                print(f"  [!] {stopped}")
+            return state, pending
+        except GraphRecursionError as exc:
+            raise RuntimeError(stopped) from exc
+        except Exception as exc:
+            if provider.PROVIDER_STATUS["active"] != "deepseek" and provider.is_timeout(exc):
+                raise provider.answer_timeout() from exc
+            kind = provider.failure_kind(exc)
+            if provider.PROVIDER_STATUS["active"] != "deepseek" or kind == "request":
+                raise
+            payload = None
+            if kind == "transient" and not retried:
+                retried = True
+                time.sleep(1)
+                continue
+            provider.downgrade(exc)
+            _bind_llm()
+            print(provider.status_banner())
+
+
+def answer_interrupts(pending: list) -> dict:
+    """Ask the user about each paused tool call: confirm a request, or supply a credential. Anything
+    but an explicit yes means no. Returns {interrupt id: answer} so parallel calls can't be mixed up."""
+    answers = {}
+    for item in pending:
+        ask = item.value
+        try:
+            if ask["kind"] == "confirm":
+                print("\n  The agent wants to send this real request:")
+                print(textwrap.indent(ask["preview"], "     "))
+                answers[item.id] = input("  Send it? (y/N): ").strip().lower() in ("y", "yes")
+                if not answers[item.id]:
+                    print("  (not sent)")
+            else:
+                token = getpass.getpass(f"Provide token for {ask['host']} (blank to cancel): ")
+                answers[item.id] = token.strip() or "__CANCEL__"
+        except (KeyboardInterrupt, EOFError):
+            # RESOLVE the pending call rather than abandoning it: a tool call with no result wedges
+            # the thread, and every later turn fails with INVALID_CHAT_HISTORY.
+            print("\n(cancelled)")
+            answers[item.id] = False if ask["kind"] == "confirm" else "__CANCEL__"
+    return answers
+
+
+def _read_file_part(prompt: str) -> FilePart | None:
+    path = input(prompt).strip().strip("\"'")
+    if not path:
+        return None
+    import mimetypes
+    with open(path, "rb") as f:
+        data = f.read()
+    return FilePart(os.path.basename(path), data,
+                    mimetypes.guess_type(path)[0] or "application/octet-stream")
+
+
+def _collect_body(info: dict) -> tuple[Any, dict[str, list[FilePart]]] | None:
+    """Ask for each required body field, then optional ones as JSON. None means cancelled. A sample is
+    only ever shown: it is never sent in place of a value the user didn't give."""
+    schema = info["request"]
+    mode = body_mode(info.get("content_type") or "", schema)
+    files: dict[str, list[FilePart]] = {}
+    try:
+        if mode == "raw":
+            part = _read_file_part("     file to send (path): ")
+            if part is None:
+                print("     (no file - call cancelled)")
+                return None
+            return None, {"file": [part]}
+        wanted_files = file_fields(schema) if mode == "multipart" else {}
+        required = _object_required(schema)
+        for fname in wanted_files:
+            part = _read_file_part(f"     {fname} (file path, "
+                                   f"{'required' if fname in required else 'optional'}): ")
+            if part:
+                files[fname] = [part]
+            elif fname in required:
+                print("     (that one is required - call cancelled)")
+                return None
+    except OSError as ex:
+        print(f"     (can't read that file: {ex} - call cancelled)")
+        return None
+
+    props = {k: _deref(v) or {} for k, v in _object_properties(schema).items()
+             if k not in wanted_files}
+    if not props:      # an array or free-form body has no named fields to ask for one at a time
+        if files:
+            return {}, files
+        print(f"     sample body: {json.dumps(_example_from_schema(schema))}")
+        raw = input("     paste the JSON body (Enter for none): ").strip()
+        try:
+            return (json.loads(raw) if raw else None), files
+        except json.JSONDecodeError as ex:
+            print(f"     (invalid JSON: {ex} - call cancelled)")
+            return None
+    body = {}
+    notes = body_notes(schema)
+    for fname in (name for name in required if name in props):
+        for item in notes:
+            about = describe_field(item["note"], item["sample"], item["choices"])
+            if about and (item["field"] == fname
+                          or (item["required"] and item["field"].startswith((f"{fname}.", f"{fname}[].")))):
+                print(f"     ({item['field']}: {about})")
+        sub = props[fname]
+        t = sub.get("type") or ("object" if _object_properties(sub) else "?")
+        nested = t in ("object", "array")
+        if nested:
+            print(f"     {fname} (required, {t}) - sample only: {json.dumps(_example_from_schema(sub))}")
+        val = input(f"     {'paste JSON for ' if nested else ''}{fname} (required, {t}): ").strip()
+        if not val:
+            print("     (that one is required - call cancelled)")
+            return None
+        try:
+            body[fname] = json.loads(val) if nested else _coerce(val, t)
+        except json.JSONDecodeError as ex:
+            print(f"     (invalid JSON: {ex} - call cancelled)")
+            return None
+    optional = [k for k in props if k not in required]
+    if optional:
+        print(f"     optional fields available: {', '.join(optional[:20])}"
+              + (" ..." if len(optional) > 20 else ""))
+        raw = input('     paste a JSON object of optional fields to add (e.g. {"start_time": "..."}), '
+                    "or Enter for none: ").strip()
+        if raw:
+            try:
+                body.update(json.loads(raw))
+            except (json.JSONDecodeError, TypeError, ValueError) as ex:
+                print(f"     (not a JSON object: {ex} - call cancelled)")
+                return None
+    return (body or None), files
+
+
+_ADDRESSES: dict[str, str] = {}      # incomplete address in a spec -> the real one the user gave
+
 
 def run_grounded_call(e: Endpoint, base_url: str) -> None:
     """Execute a REAL call to endpoint `e`, collecting every value from the USER, never the model.
@@ -1950,14 +2773,40 @@ def run_grounded_call(e: Endpoint, base_url: str) -> None:
     the fully assembled request, and fires only on explicit confirmation. This is the grounding
     guarantee for writes - the agent can't invent a meetingId or a required field, because it never
     supplies one. (Cancel any prompt with a blank line.)"""
-    from urllib.parse import quote, urlencode
     print(f"  -> preparing a real call to {e.method} {e.path}. I'll ask for the required values.")
+    info = ENDPOINT_SCHEMAS.get((e.method.upper(), e.path)) or {}
+
+    # 0. Where it goes, before asking for anything. Some APIs host uploads, downloads and OAuth on
+    #    different hosts than the main base URL, and the credential prompt must name the real one.
+    try:
+        call_base = endpoint_base_url(e.method, e.path, base_url)
+    except ValueError as exc:
+        print(f"  ({exc}; cancelling)")
+        return
+    if not call_base:
+        print("  (no base_url on this spec - can't build an absolute URL; cancelling)")
+        return
+    if incomplete_address(call_base):
+        typed = _ADDRESSES.get(call_base) or input(
+            f"     The spec gives an incomplete address ({call_base}). Your API's full address "
+            "(https://...): ").strip().rstrip("/")
+        if incomplete_address(typed):
+            print("     (that isn't a complete address - call cancelled)")
+            return
+        _ADDRESSES[call_base] = call_base = typed
+    elif call_base.rstrip("/") != (base_url or "").rstrip("/"):
+        print(f"  [note] this endpoint is served from {call_base}, not the spec's {base_url}.")
+    ctype = info.get("content_type") or ""
+    if info.get("request") and not body_mode(ctype, info["request"]):
+        print(f"  [!] this endpoint expects {ctype}, which this flow can't send. Cancelling.")
+        return
+
     params = endpoint_params(e.method, e.path)
     by_name = {p["name"]: p for p in params}
 
     # 1. Path params: every {placeholder} in the path is required.
-    path = e.path
-    for name in re.findall(r"{([^}]+)}", e.path):
+    path = url_path(e.path)
+    for name in re.findall(r"{([^}]+)}", path):
         meta = by_name.get(name, {})
         if meta.get("desc"):
             print(f"     ({name}: {meta['desc']})")
@@ -1968,138 +2817,131 @@ def run_grounded_call(e: Endpoint, base_url: str) -> None:
         path = path.replace("{" + name + "}", quote(val, safe=""))
 
     # 2. Query params: required must be filled; optional can be skipped with a blank line.
-    query = {}
+    # Headers and cookies are asked for only when required (`Notion-Version`), to keep this short.
+    query, headers, cookies = {}, {}, {}
+    destinations = {"query": query, "header": headers, "cookie": cookies}
     for p in params:
-        if p["in"] != "query":
+        if p["in"] not in destinations or p.get("credential") or (p["in"] != "query" and not p["required"]):
             continue
         tag = "required" if p["required"] else "optional, Enter to skip"
-        extra = f", default={p['default']}" if p.get("default") is not None else ""
+        extra = f", default={param_input_text(p['default'])}" if p.get("default") is not None else ""
+        if (p["type"] or "").startswith("array"):
+            extra += ", separate values with commas"
         if p.get("desc"):
             print(f"     ({p['name']}: {p['desc']})")
-        val = input(f"     {p['name']} (query, {p['type'] or '?'}, {tag}{extra}): ").strip()
+        if takes_object(p):
+            extra += ", as JSON"
+        typed = input(f"     {p['name']} ({p['in']}, {p['type'] or '?'}, {tag}{extra}): ").strip()
+        if not typed and p["required"] and p.get("default") is not None:
+            typed = param_input_text(p["default"])
+        try:
+            val = parse_param_input(p, typed)
+        except ValueError as exc:
+            print(f"     ({exc} - call cancelled)")
+            return
         if val:
-            query[p["name"]] = val
+            destinations[p["in"]][p["name"]] = val
         elif p["required"]:
             print("     (that one is required - call cancelled)")
             return
 
-    # 3. Body: prompt each required top-level field; let the user add optional fields as JSON.
-    body = None
-    req_schema = (ENDPOINT_SCHEMAS.get((e.method, e.path)) or {}).get("request")
-    if req_schema:
-        props = _object_properties(req_schema)
-        required = _object_required(req_schema)
-        body = {}
-        for fname in required:
-            sub = props.get(fname, {})
-            t = sub.get("type", "?")
-            if t in ("object", "array") or "properties" in sub:
-                print(f"     {fname} (required, {t}) - example: {json.dumps(_example_from_schema(sub))}")
-                raw = input(f"     paste JSON for {fname} (Enter to use the example): ").strip()
-                try:
-                    body[fname] = json.loads(raw) if raw else _example_from_schema(sub)
-                except json.JSONDecodeError as ex:
-                    print(f"     (invalid JSON: {ex} - call cancelled)")
-                    return
-            else:
-                val = input(f"     {fname} (required, {t}): ").strip()
-                if not val:
-                    print("     (that one is required - call cancelled)")
-                    return
-                body[fname] = _coerce(val, t)
-        optional = [k for k in props if k not in required]
-        if optional:
-            preview = ", ".join(optional[:20]) + (" ..." if len(optional) > 20 else "")
-            print(f"     optional fields available: {preview}")
-            raw = input('     paste a JSON object of optional fields to add (e.g. {"start_time": "..."}), '
-                        "or Enter for none: ").strip()
-            if raw:
-                try:
-                    body.update(json.loads(raw))
-                except json.JSONDecodeError as ex:
-                    print(f"     (ignored - invalid JSON: {ex})")
-        if not body:
-            body = None   # nothing supplied -> send no body at all
+    # 3. Body.
+    body, files = None, {}
+    if info.get("request"):
+        collected = _collect_body(info)
+        if collected is None:
+            return
+        body, files = collected
 
     # 4. Auth placement comes from the SPEC, not from a guess. An `apiKey in query` scheme has to go
     #    into the URL, so this is resolved before the URL is assembled.
     schemes = endpoint_auth_schemes(e.method, e.path)
-    kind = cred_name = template = ""
+    host = urlparse(call_base).netloc
     if schemes:
         print(f"     auth: {auth_instructions(e.method, e.path)}")
         try:
-            kind, cred_name, template = _credential_placement(schemes)
+            option = next((o for o in credential_options(auth_choices(e.method, e.path))
+                           if o["supported"]), None)
+            if option is None:
+                _credential_placement(schemes)       # raises, naming what is documented
+            others = [_credential_placement([name])
+                      for name in auth_companions(e.method, e.path, option["name"])]
+            kind, cred_name, template = option["kind"], option["parameter"], option["template"]
         except ValueError as exc:
             print(f"  [!] {exc} Refusing to guess; call cancelled.")
             return
-    else:
-        print("     (the spec documents no authentication for this endpoint)")
-
-    # 5. Get a token for the host if we don't already have one (never shown to the model).
-    probe_host = urlparse(base_url).netloc
-    if schemes and probe_host and probe_host not in SECRETS:
-        label = (f"{cred_name} header" if kind == "header" and cred_name != "Authorization"
-                 else f"{template.split()[0] if ' ' in template else 'API'} token")
+        # A credential belongs to the host it was entered for. Sending it anywhere else is the user's
+        # decision, even when the same API documents both hosts.
+        main_host = urlparse(base_url or "").netloc
         try:
-            tok = getpass.getpass(f"     {label} for {probe_host} (Enter to send without auth): ")
+            if host not in SECRETS and main_host in SECRETS:
+                if input(f"     Send your {main_host} credential to {host}? (y/N): "
+                         ).strip().lower() in ("y", "yes"):
+                    SECRETS[host] = SECRETS[main_host]
+            if host not in SECRETS:
+                label = (f"{cred_name} {kind}" if cred_name != "Authorization" else
+                         "username:password" if template.startswith("Basic") else
+                         f"{template.split()[0]} token" if " " in template else "Authorization header")
+                tok = getpass.getpass(f"     {label} for {host} (Enter to send without auth): ")
+                if tok.strip():
+                    SECRETS[host] = tok.strip()
+            for position, (where, name, _) in enumerate(others, 2):
+                if host in SECRETS and secret_slot(host, position) not in SECRETS:
+                    tok = getpass.getpass(f"     {name} {where} for {host} (also needed): ").strip()
+                    if not tok:
+                        print("     (both credentials are needed - call cancelled)")
+                        return
+                    SECRETS[secret_slot(host, position)] = tok
         except (EOFError, KeyboardInterrupt):
             print("\n     (call cancelled)")
             return
-        if tok.strip():
-            SECRETS[probe_host] = tok
-
-    headers = {}
-    cookies = {}
-    if schemes and probe_host in SECRETS:
-        # Placeholder only; the real token is substituted inside _do_http_call, at HTTP time.
-        if kind == "query":
-            query[cred_name] = "{{TOKEN}}"
-        elif kind == "cookie":
-            cookies[cred_name] = "{{TOKEN}}"
-        else:
-            headers[cred_name] = template
+        if host in SECRETS:
+            # Placeholder only; the real token is substituted inside _do_http_call, at HTTP time.
+            for position, (where, name, form) in enumerate([(kind, cred_name, template), *others], 1):
+                destinations[where][name] = form.replace("{{TOKEN}}", token_placeholder(position))
+    else:
+        print("     (the spec documents no authentication for this endpoint)")
+        # A spec with no login at all has usually just left it out. Ask; never assume.
+        if not any(i.get("auth_schemes") or i.get("security_explicit_none")
+                   for i in ENDPOINT_SCHEMAS.values()):
+            try:
+                if host not in SECRETS:
+                    tok = getpass.getpass(f"     If {host} needs a Bearer token, paste it "
+                                          "(Enter to send without): ").strip()
+                    if tok:
+                        SECRETS[host] = tok
+            except (EOFError, KeyboardInterrupt):
+                print("\n     (call cancelled)")
+                return
+            if host in SECRETS:
+                headers["Authorization"] = "Bearer {{TOKEN}}"
     if cookies:
         headers["Cookie"] = "; ".join(f"{key}={value}" for key, value in cookies.items())
 
-    # 6. Assemble the full URL (after any query-placed credential is in `query`).
-    #    Honour a per-operation server override — some APIs host uploads, downloads and OAuth on
-    #    different hosts than the main base URL.
-    try:
-        call_base = endpoint_base_url(e.method, e.path, base_url)
-    except ValueError as exc:
-        print(f"  ({exc}; cancelling)")
-        return
-    if not call_base:
-        print("  (no base_url on this spec - can't build an absolute URL; cancelling)")
-        return
-    if call_base.rstrip("/") != (base_url or "").rstrip("/"):
-        print(f"  [note] this endpoint is served from {call_base}, not the spec's {base_url}.")
-    url = call_base.rstrip("/") + path + ("?" + urlencode(query) if query else "")
-    host = urlparse(url).netloc
-
-    ctype = (ENDPOINT_SCHEMAS.get((e.method, e.path)) or {}).get("content_type") or ""
-    if body is not None:
-        if ctype and ctype != "application/json":
-            # We can only send JSON here. Say so instead of firing a request the API will reject.
-            print(f"  [!] this endpoint expects {ctype}, but this flow can only send JSON. "
-                  f"The call would be rejected on content type - use the API's own client or curl "
-                  f"for {ctype} requests. Cancelling.")
-            return
-        headers["Content-Type"] = "application/json"
+    # 5. Assemble the full URL (after any query-placed credential is in `query`).
+    url = call_base.rstrip("/") + path + ("?" + encode_query(params, query) if query else "")
+    content = None
+    if body is not None or files:
+        content = encode_body(ctype, body, files, info.get("encoding"), info.get("request"))
+        if body_mode(ctype, info.get("request")) != "multipart":   # `requests` adds the boundary
+            headers["Content-Type"] = ctype or JSON_TYPE
 
     # 6. Show the assembled request (token stays a placeholder) and require explicit confirmation.
     print("\n  Ready to send this real request:")
-    print(f"     {e.method} {url}")
+    print(f"     {e.method} {mask_placeholders(url)}")
     if headers:
-        print(f"     headers: {headers}")
+        print(f"     headers: {mask_placeholders(headers)}")
     if body is not None:
-        print(f"     body: {json.dumps(body, indent=2)}")
+        print(f"     body ({ctype or JSON_TYPE}): {json.dumps(body, indent=2)}")
+    for fname, parts in files.items():
+        print(f"     {fname}: {', '.join(p.label() for p in parts)}")
     if input("  Fire it? (y/N): ").strip().lower() not in ("y", "yes"):
         print("  (not sent)")
         return
 
     # 7. Fire. Grounding is guaranteed (path is spec-derived), so skip the corpus check.
-    print(_do_http_call(url, e.method, headers, body, check_grounding=False))
+    print_result(_do_http_call(url, e.method, headers, body, check_grounding=False,
+                               response_limit=None, content=content))
 
 if __name__ == "__main__":
     import sys
@@ -2121,9 +2963,10 @@ if __name__ == "__main__":
     print(provider.status_banner())
 
     print("Agent ready. Type 'end session' to quit.")
+    replay = ""                        # a turn to run again after the model changed under it
     while True:
         try:
-            user_text = input("you> ")
+            user_text, replay = replay or input("you> "), ""
         except EOFError:                 # EOF (Ctrl+Z<Enter> on Windows, Ctrl+D on Unix): exit clean
             print()
             break
@@ -2133,6 +2976,9 @@ if __name__ == "__main__":
 
         if user_text.strip() == "end session":
             break
+        protect(SECRETS.values())
+        if not _onboard_target(user_text):       # a docs link may need its own token to load
+            user_text = redact_chat_text(user_text, SECRETS.values())
 
         # Per-turn safety net: no single turn (bad input, model/network error, Ctrl+C) should be
         # able to kill the session. onboard() keeps its own inner try/except for a specific message.
@@ -2165,6 +3011,9 @@ if __name__ == "__main__":
                 DOC_CORPUS.clear()   # fresh evidence corpus so an earlier API can't leak in
                 try:
                     new_spec = onboard(target)
+                except provider.BackendSwitched:
+                    last_spec = _prev[0]; _restore()
+                    raise                                # replayed below, on the new model
                 except Exception as e:
                     print(f"(onboarding failed: {e} - keeping the current spec)")
                     last_spec = _prev[0]; _restore()
@@ -2240,9 +3089,6 @@ if __name__ == "__main__":
                               f"to continue, or 'extract' for the full spec.")
                     continue
 
-                TEST_INTENT = ("test ", "test the", "call it", "make a call", "make a request",
-                               "make the call", "hit the", "hit it", "try it", "run it",
-                               "actually call", "live call", "send a request", "fire the")
                 EXAMPLE_INTENT = ("example", "sample", "payload", "request body", "response body",
                                   "response look like", "what does the response", "show me the response",
                                   "what fields", "json response", "shape of", "schema")
@@ -2263,149 +3109,134 @@ if __name__ == "__main__":
                 # test/execute -> deterministic grounded call: collect required inputs FROM THE USER
                 # (path/query params + required body fields), confirm, then fire. The model never
                 # supplies values, so it can't invent a meetingId or a required field. Needs a concrete
-                # endpoint (named, or the one in focus); otherwise fall through to the exploratory agent.
-                if any(p in lower for p in TEST_INTENT):
+                # endpoint (named, or the one in focus).
+                if wants_call(user_text, named, last_endpoint):
                     target = named or last_endpoint
-                    if target is not None:
-                        try:
-                            run_grounded_call(target, last_spec.base_url or "")
-                        except (EOFError, KeyboardInterrupt):
-                            print("\n  (call cancelled - back to prompt)")
-                        last_endpoint = target
+                    try:
+                        run_grounded_call(target, last_spec.base_url or "")
+                    except (EOFError, KeyboardInterrupt):
+                        print("\n  (call cancelled - back to prompt)")
+                    last_endpoint = target
+                    continue
+                if is_bare_call_command(user_text):
+                    print("  Name an endpoint first, for example: call "
+                          f"{last_spec.endpoints[0].method} {last_spec.endpoints[0].path}")
+                    continue
+
+                # 0. Anaphoric follow-up about the last endpoint ("payload for THIS endpoint",
+                #    "what scopes does THIS action need") -> answer about last_endpoint, resolved
+                #    HERE before any fresh search. This is what stops a follow-up from (a) running
+                #    an irrelevant semantic search and (b) overwriting the focus endpoint with that
+                #    search's top off-topic hit. Crucially, it does NOT reassign last_endpoint - a
+                #    follow-up asks *about* the current endpoint, it doesn't move the focus.
+                if anaphoric and not named:
+                    e = last_endpoint
+                    if any(p in lower for p in EXAMPLE_INTENT):
+                        emit_example(e, user_text)
+                    else:
+                        grounded = (
+                            "Answer the user's question about THIS API endpoint using ONLY the "
+                            "info below. Everything documented is there: the method, path, "
+                            "description, response fields, every parameter (with its location, "
+                            "type, description, example, and whether it is required or "
+                            "optional), the required request-body fields, and the OAuth scopes. "
+                            "Report required vs optional EXACTLY as marked - never call an "
+                            "optional parameter required. The response/request shapes are given "
+                            "in full, ALL nested levels - answer questions about nested fields "
+                            "(what is inside an array or object) from that tree. " + SHORTENED_RULE +
+                            "If the answer genuinely isn't below - "
+                            "e.g. rate limits or error codes - say so plainly and do NOT guess. "
+                            "Do NOT invent endpoints, paths, parameters, or fields.\n\n"
+                            f"Endpoint:\n{endpoint_listing([e], param_detail=True)}"
+                            f"\n\nUser question: {user_text}"
+                        )
+                        print(f"  -> answering about {e.method} {e.path} from the onboarded spec...")
+                        grounded_answer(grounded, last_spec)
+                    continue
+
+                # 1. Example/payload for a NAMED endpoint -> synthesize from schema (no live call),
+                #    honoring which DIRECTION the user asked about. (Anaphoric example asks were
+                #    already handled above.)
+                if named and any(p in lower for p in EXAMPLE_INTENT):
+                    emit_example(named, user_text)
+                    last_endpoint = named
+                    continue
+
+                # 2. A named endpoint, or a describe-style question -> describe it, grounded.
+                if named or any(w in lower for w in DESCRIBE_INTENT):
+                    matches = _find_endpoints(last_spec, user_text)
+                    if matches:
+                        listing = endpoint_listing(matches, param_detail=len(matches) == 1)
+                        grounded = (
+                            "Answer the user's question about these API endpoints using ONLY the "
+                            "info below - the method, path, description, response fields, "
+                            "parameters, required body fields and OAuth scopes listed there are "
+                            "the ONLY documented facts. Report required vs optional EXACTLY as "
+                            "marked - never call an optional parameter required. Where a full "
+                            "nested response shape is given, use it to answer questions about "
+                            "fields inside an array or object. " + SHORTENED_RULE +
+                            "Do NOT invent "
+                            "endpoints, paths, parameters, or response fields, and do NOT "
+                            "suggest a live call.\n\n"
+                            f"Endpoints:\n{listing}\n\nUser question: {user_text}"
+                        )
+                        print("  -> answering from the onboarded spec (no tool call needed)...")
+                        grounded_answer(grounded, last_spec)
+                        last_endpoint = matches[0]
                         continue
 
-                if not any(p in lower for p in TEST_INTENT):
-                    # 0. Anaphoric follow-up about the last endpoint ("payload for THIS endpoint",
-                    #    "what scopes does THIS action need") -> answer about last_endpoint, resolved
-                    #    HERE before any fresh search. This is what stops a follow-up from (a) running
-                    #    an irrelevant semantic search and (b) overwriting the focus endpoint with that
-                    #    search's top off-topic hit. Crucially, it does NOT reassign last_endpoint - a
-                    #    follow-up asks *about* the current endpoint, it doesn't move the focus.
-                    if anaphoric and not named:
-                        e = last_endpoint
-                        if any(p in lower for p in EXAMPLE_INTENT):
-                            emit_example(e, user_text)
-                        else:
-                            grounded = (
-                                "Answer the user's question about THIS API endpoint using ONLY the "
-                                "info below. Everything documented is there: the method, path, "
-                                "description, response fields, every parameter (with its location, "
-                                "type, description, example, and whether it is required or "
-                                "optional), the required request-body fields, and the OAuth scopes. "
-                                "Report required vs optional EXACTLY as marked - never call an "
-                                "optional parameter required. The response/request shapes are given "
-                                "in full, ALL nested levels - answer questions about nested fields "
-                                "(what is inside an array or object) from that tree. If any block is "
-                                "marked [!] TRUNCATED, say so in your answer and tell the user the "
-                                "rest is in the API's own docs. If the answer genuinely isn't below - "
-                                "e.g. rate limits or error codes - say so plainly and do NOT guess. "
-                                "Do NOT invent endpoints, paths, parameters, or fields.\n\n"
-                                f"Endpoint:\n{endpoint_listing([e], param_detail=True)}"
-                                f"\n\nUser question: {user_text}"
-                            )
-                            print(f"  -> answering about {e.method} {e.path} from the onboarded spec...")
-                            grounded_answer(grounded, last_spec)
+                # 3. Any other request/question -> RAG discovery over the FULL spec, grounded.
+                if any(s in lower for s in QUESTION_SIGNALS):
+                    if not endpoint_index_ready(last_spec):
+                        print(f"  -> indexing {len(last_spec.endpoints)} endpoints for semantic "
+                              f"search (one time, ~a minute)...")
+                    try:
+                        ensure_endpoint_index(last_spec)
+                    except Exception as exc:
+                        print(f"  (semantic index unavailable: {exc} - using keyword match)")
+                    # search_endpoints() splits compound asks ("create a meeting THEN download the
+                    # recording") so each intent retrieves; falls back to keyword if no index.
+                    matches = search_endpoints(user_text) or _find_endpoints(last_spec, user_text)
+                    if matches:
+                        listing = endpoint_listing(matches)
+                        grounded = (
+                            f"The user is looking for an endpoint in the {last_spec.base_url or 'onboarded'} "
+                            "API. Below are the closest-matching candidate endpoints (nearest matches, "
+                            "NOT guaranteed relevant), each with its documented response fields. Tell "
+                            "the user which one(s) do what they asked - and if they're after a specific "
+                            "value, which endpoint's response field holds it - using ONLY these "
+                            "candidates and their listed fields. If none fit, say so plainly and note "
+                            "what these cover. Do not mention, imply, or recommend a plausible "
+                            "endpoint that is not in the candidate list; if the API would need a "
+                            "missing endpoint, say that this spec does not document one. Nested "
+                            "response shapes are given in full where "
+                            "available - use them when the user asks for a field inside an "
+                            "object or array. " + SHORTENED_RULE +
+                            "Do NOT invent endpoints, paths, parameters, or fields, "
+                            "and do NOT make a live call.\n\n"
+                            f"Candidates:\n{listing}\n\nUser request: {user_text}"
+                        )
+                        print(f"  -> semantic search over {len(ENDPOINT_INDEX) or len(last_spec.endpoints)} "
+                              f"endpoints (no tool call needed)...")
+                        grounded_answer(grounded, last_spec)
+                        last_endpoint = matches[0]
                         continue
-
-                    # 1. Example/payload for a NAMED endpoint -> synthesize from schema (no live call),
-                    #    honoring which DIRECTION the user asked about. (Anaphoric example asks were
-                    #    already handled above.)
-                    if named and any(p in lower for p in EXAMPLE_INTENT):
-                        emit_example(named, user_text)
-                        last_endpoint = named
-                        continue
-
-                    # 2. A named endpoint, or a describe-style question -> describe it, grounded.
-                    if named or any(w in lower for w in DESCRIBE_INTENT):
-                        matches = _find_endpoints(last_spec, user_text)
-                        if matches:
-                            listing = endpoint_listing(matches, param_detail=len(matches) == 1)
-                            grounded = (
-                                "Answer the user's question about these API endpoints using ONLY the "
-                                "info below - the method, path, description, response fields, "
-                                "parameters, required body fields and OAuth scopes listed there are "
-                                "the ONLY documented facts. Report required vs optional EXACTLY as "
-                                "marked - never call an optional parameter required. Where a full "
-                                "nested response shape is given, use it to answer questions about "
-                                "fields inside an array or object. If any block is marked "
-                                "[!] TRUNCATED, say so and point the user at the API's own docs. "
-                                "Do NOT invent "
-                                "endpoints, paths, parameters, or response fields, and do NOT "
-                                "suggest a live call.\n\n"
-                                f"Endpoints:\n{listing}\n\nUser question: {user_text}"
-                            )
-                            print("  -> answering from the onboarded spec (no tool call needed)...")
-                            grounded_answer(grounded, last_spec)
-                            last_endpoint = matches[0]
-                            continue
-
-                    # 3. Any other request/question -> RAG discovery over the FULL spec, grounded.
-                    if any(s in lower for s in QUESTION_SIGNALS):
-                        if not endpoint_index_ready(last_spec):
-                            print(f"  -> indexing {len(last_spec.endpoints)} endpoints for semantic "
-                                  f"search (one time, ~a minute)...")
-                        try:
-                            ensure_endpoint_index(last_spec)
-                        except Exception as exc:
-                            print(f"  (semantic index unavailable: {exc} - using keyword match)")
-                        # search_endpoints() splits compound asks ("create a meeting THEN download the
-                        # recording") so each intent retrieves; falls back to keyword if no index.
-                        matches = search_endpoints(user_text) or _find_endpoints(last_spec, user_text)
-                        if matches:
-                            listing = endpoint_listing(matches)
-                            grounded = (
-                                f"The user is looking for an endpoint in the {last_spec.base_url or 'onboarded'} "
-                                "API. Below are the closest-matching candidate endpoints (nearest matches, "
-                                "NOT guaranteed relevant), each with its documented response fields. Tell "
-                                "the user which one(s) do what they asked - and if they're after a specific "
-                                "value, which endpoint's response field holds it - using ONLY these "
-                                "candidates and their listed fields. If none fit, say so plainly and note "
-                                "what these cover. Do not mention, imply, or recommend a plausible "
-                                "endpoint that is not in the candidate list; if the API would need a "
-                                "missing endpoint such as bookings, scheduling, checkout, or creation "
-                                "of another resource, say that this spec does not document one. Nested "
-                                "response shapes are given in full where "
-                                "available - use them when the user asks for a field inside an "
-                                "object or array. If any block is marked [!] TRUNCATED, say so and "
-                                "point the user at the API's own docs. "
-                                "Do NOT invent endpoints, paths, parameters, or fields, "
-                                "and do NOT make a live call.\n\n"
-                                f"Candidates:\n{listing}\n\nUser request: {user_text}"
-                            )
-                            print(f"  -> semantic search over {len(ENDPOINT_INDEX) or len(last_spec.endpoints)} "
-                                  f"endpoints (no tool call needed)...")
-                            grounded_answer(grounded, last_spec)
-                            last_endpoint = matches[0]
-                            continue
                 # nothing matched -> fall through to the normal tool-agent
 
-            state, interrupt_value = run_turn({"messages": [("user", user_text)]}, config)
+            state, pending = run_turn({"messages": [("user", user_text)]}, config)
 
             attempts = 0
-            while interrupt_value is not None:
+            while pending:
                 for m in state["messages"][-3:]:        # SHOW why it's asking (e.g. the 401)
                     m.pretty_print()
-
-                attempts += 1
+                attempts += any(item.value["kind"] == "token" for item in pending)
                 if attempts > 3:                        # safety net against infinite re-auth
                     print(">>> Too many auth attempts - cancelling. Is the token valid?")
-                    state, interrupt_value = run_turn(Command(resume="__CANCEL__"), config)
-                    break
-
-                try:
-                    token = getpass.getpass(f"{interrupt_value} (blank to cancel): ")
-                except (KeyboardInterrupt, EOFError):
-                    # Ctrl+C or EOF at the auth prompt: abort the input, but RESOLVE the pending
-                    # tool call first. Bailing out here would leave an authorize() call with no
-                    # ToolMessage, wedging the thread (every later turn -> INVALID_CHAT_HISTORY).
-                    # Cancelling feeds authorize() its __CANCEL__ result, closing the call cleanly.
-                    print("\n(cancelled - clearing pending authorization)")
-                    state, interrupt_value = run_turn(Command(resume="__CANCEL__"), config)
-                    continue
-                if not token.strip():                   # escape hatch
-                    state, interrupt_value = run_turn(Command(resume="__CANCEL__"), config)
-                    continue
-                state, interrupt_value = run_turn(Command(resume=token), config)
+                    answers = {item.id: "__CANCEL__" if item.value["kind"] == "token" else False
+                               for item in pending}
+                else:
+                    answers = answer_interrupts(pending)
+                state, pending = run_turn(Command(resume=answers), config)
 
             for m in state["messages"][-3:]:            # final result
                 m.pretty_print()
@@ -2417,11 +3248,18 @@ if __name__ == "__main__":
                     spec = last_spec or extract_api_spec()   # reuse onboarding spec if we have one
                     print("\n=== STRUCTURED API SPEC ===")
                     print(spec.model_dump_json(indent=2))
+                except provider.BackendSwitched:
+                    print(provider.status_banner())      # the answer is already printed; don't replay
                 except Exception as e:
                     print(f"(extraction skipped: {e})")
 
         except KeyboardInterrupt:        # Ctrl+C mid-turn: abort this turn, keep the session alive
             print("\n(cancelled - back to prompt)")
+            continue
+        except provider.BackendSwitched:
+            print(provider.status_banner())
+            print("(answering again with the local model)")
+            replay = user_text
             continue
         except Exception as e:           # model/network/other failure: report and stay alive
             hint = " - is the Ollama server running?" if "connect" in str(e).lower() else ""

@@ -6,6 +6,7 @@ import sys
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 import agent as A
+import session_memory as M
 import ui_service as UI
 
 
@@ -48,10 +49,13 @@ check(any(name == "route" and payload.get("route") == "listing"
           for name, payload in trace_spans),
       "the trace records the selected route")
 
-compound_matches = A._find_endpoints(spec, "create an event and add attendees", limit=8)
+compound_matches = A._find_endpoints(spec, "create an event and add invitees", limit=8)
 compound_names = {(endpoint.method, endpoint.path) for endpoint in compound_matches}
 check(("POST", "/invitees") in compound_names,
-      "attendee language deterministically retrieves Calendly's invitees endpoint")
+      "keyword matching finds both halves of a compound request")
+check("booking" in A._endpoint_text(M.resolve_endpoint(spec, "POST /invitees")).lower(),
+      "search reads the API's own notes, so \"book a meeting\" can find an endpoint titled \"invitee\"")
+check(UI.sample_call(spec) == "GET /users/me", "examples shown to the user exist in the loaded API")
 check(any(method == "POST" and "event_type" in path for method, path in compound_names),
       "the same compound request also retrieves an event-type creation endpoint")
 workflow_candidates = [
@@ -135,8 +139,8 @@ check(
     "'run this: METHOD /path' routes directly to the populated call builder",
 )
 check(
-    "grey text is only a sample and is not sent" in named_run.text,
-    "the call handoff tells the user that the form is already populated",
+    "Nothing is sent until you confirm" in named_run.text,
+    "the call handoff tells the user that nothing is sent yet",
 )
 
 candidate_warning = UI.verify_candidate_mentions(
@@ -366,7 +370,7 @@ try:
         body={"name": "demo", "settings": {}},
     )
 except ValueError as exc:
-    nested_required_rejected = "$.settings.enabled" in str(exc)
+    nested_required_rejected = "Fill in `settings.enabled`" in str(exc)
 else:
     nested_required_rejected = False
 check(nested_required_rejected, "nested required body fields are validated before sending")

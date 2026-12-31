@@ -1,0 +1,8 @@
+[client]
+# Hides Streamlit's developer options. Copying text from the page could trigger its "C" shortcut and
+# open a "Clear caches" pop-up.
+toolbarMode = "viewer"
+
+[browser]
+# Streamlit sends anonymous usage statistics by default. This app handles account data, so it is off.
+gatherUsageStats = false

@@ -16,15 +16,27 @@ import uuid
 
 import streamlit as st
 
-import agent as A
 import provider
+import redaction
+
+# A hot edit can keep an old module in memory, and the others import names from these two.
+if not hasattr(redaction, "scrub"):
+    importlib.reload(redaction)
+if not hasattr(provider, "BackendSwitched"):
+    importlib.reload(provider)
+
+import agent as A
+import session_memory as M
 import ui_service as UI
+from redaction import protect, redact_body_text, redact_chat_text
 
 # Streamlit reruns this file but can retain already-imported local modules. Reload an older service
 # contract before rendering so a hot edit cannot leave the page calling a stale function signature.
-if getattr(A, "API_VERSION", 0) < 4:
+if getattr(A, "API_VERSION", 0) < 10:
     importlib.reload(A)
-if getattr(UI, "API_VERSION", 0) < 13:
+if not hasattr(M, "remember_result"):
+    importlib.reload(M)
+if getattr(UI, "API_VERSION", 0) < 20:
     importlib.reload(UI)
 
 
@@ -37,7 +49,7 @@ st.set_page_config(
 st.markdown(
     """
     <style>
-    .block-container {padding-top: 2rem; padding-bottom: 3rem;}
+    .block-container {padding-top: 2.5rem; padding-bottom: 3rem;}
     [data-testid="stMetricValue"] {font-size: 1.35rem;}
     .muted {color: #6b7280; font-size: .92rem;}
     </style>
@@ -64,10 +76,29 @@ def _init_state() -> None:
         "last_call_result": None,
         "last_api_exchange": None,
         "active_chat_call_id": "",
+        "conversation": M.new_conversation(),
+        "remembered_calls": [],     # IDs from successful responses; never sent to the model
+        "credential_approvals": {}, # "host::scheme" -> the host whose credential may be used there
     }
     for key, value in defaults.items():
         if key not in st.session_state:
             st.session_state[key] = value
+
+
+def _session_secrets() -> set[str]:
+    return {
+        str(st.session_state[key])
+        for key in st.session_state
+        if str(key).startswith("credential::") and st.session_state.get(key)
+    }
+
+
+def _add_chat_message(role: str, content: str, **extra: Any) -> None:
+    """Show a message in Chat and remember it for later turns. Anything that looks like a credential
+    is removed before it is stored, so it can't reach the history or its summary."""
+    content = redact_chat_text(content, _session_secrets())
+    st.session_state.messages.append({"role": role, "content": content, **extra})
+    M.remember_message(st.session_state.conversation, role, content)
 
 
 def _session_safe_text(value: Any) -> str:
@@ -78,12 +109,7 @@ def _session_safe_text(value: Any) -> str:
     response key such as ``echo``.
     """
     text = UI.redact_log_text(str(value))
-    secrets = {
-        str(st.session_state[key])
-        for key in st.session_state
-        if str(key).startswith("credential::") and st.session_state.get(key)
-    }
-    for secret in sorted(secrets, key=len, reverse=True):
+    for secret in sorted(_session_secrets(), key=len, reverse=True):
         text = text.replace(secret, "<redacted>")
     return text
 
@@ -267,6 +293,56 @@ def _clear_session_credential(key: str) -> None:
     st.session_state[key] = ""
 
 
+def _endpoint_url(spec: A.ApiSpec, endpoint: A.Endpoint) -> str:
+    """Where this endpoint is really served; the spec's main URL when that can't be resolved."""
+    try:
+        return A.endpoint_base_url(endpoint.method, endpoint.path, spec.base_url) or ""
+    except ValueError:
+        return spec.base_url or ""
+
+
+def _credential_for(spec: A.ApiSpec, url: str, auth_scheme: str) -> tuple[str, str]:
+    """(credential, host it was entered for) for a call to `url`. Another host's credential is used
+    only when the user approved that, and the approval stops working when it is cleared."""
+    own = st.session_state.get(_credential_state_key(url, auth_scheme), "")
+    host = urlparse(url).netloc.lower()
+    if own:
+        return own, host
+    source = st.session_state.credential_approvals.get(f"{host}::{auth_scheme}", "")
+    if source:
+        return st.session_state.get(f"credential::{source}::{auth_scheme}", ""), source
+    return "", host
+
+
+def _approve_credential(host: str, auth_scheme: str, source: str) -> None:
+    st.session_state.credential_approvals[f"{host}::{auth_scheme}"] = source
+    _log("INFO", "credentials", f"User approved sending the {source} credential to {host}")
+
+
+def _revoke_credential(host: str, auth_scheme: str) -> None:
+    st.session_state.credential_approvals.pop(f"{host}::{auth_scheme}", None)
+
+
+def _render_credential_offer(spec: A.ApiSpec, url: str, auth_scheme: str, namespace: str) -> None:
+    """For an endpoint on another host: offer the main host's credential, never use it silently."""
+    host, main = urlparse(url).netloc.lower(), urlparse(spec.base_url or "").netloc.lower()
+    if not host or host == main:
+        return
+    credential, source = _credential_for(spec, url, auth_scheme)
+    if credential and source != host:
+        st.info(f"This endpoint is served from `{host}`. You approved using your `{source}` "
+                "credential there.")
+        st.button("Stop using it there", on_click=_revoke_credential, args=(host, auth_scheme),
+                  key=_call_key(namespace, f"revoke::{host}::{auth_scheme}"))
+    elif not credential:
+        if st.session_state.get(f"credential::{main}::{auth_scheme}"):
+            st.warning(f"This request goes to `{host}`, not `{main}`. Use your `{main}` credential there?")
+            st.button(f"Use my {main} credential for {host}", on_click=_approve_credential,
+                      args=(host, auth_scheme, main),
+                      key=_call_key(namespace, f"approve::{host}::{auth_scheme}"))
+            st.caption(f"Or save a separate one: choose `{host}` under **API host** in the sidebar.")
+
+
 def _supported_auth_options(scheme_names: list[str]) -> list[dict[str, Any]]:
     return [
         option for option in A.credential_options(scheme_names)
@@ -274,23 +350,90 @@ def _supported_auth_options(scheme_names: list[str]) -> list[dict[str, Any]]:
     ]
 
 
+_LOGIN_METHODS = {
+    "None": "", "Bearer token": "bearer", "Username and password (HTTP Basic)": "basic",
+    "API key in a header": "header",
+}
+
+
+def _render_login_choice(spec: A.ApiSpec) -> None:
+    """For a spec that documents no login. The user decides; nothing is guessed."""
+    st.caption("This spec doesn't say how to log in. If your API needs a login, choose how to send it.")
+    method = st.selectbox("Login method", list(_LOGIN_METHODS),
+                          key=f"login_method::{st.session_state.source}")
+    header = ""
+    if _LOGIN_METHODS[method] == "header":
+        header = st.text_input("Header name", placeholder="e.g. X-Api-Key",
+                               key=f"login_header::{st.session_state.source}").strip()
+        if not re.fullmatch(r"[A-Za-z0-9-]+", header):
+            st.caption("Enter the header name from your API's documentation.")
+            method = "None"
+    kind = _LOGIN_METHODS[method]
+    current = A.AUTH_SCHEMES.get(A.CHOSEN_SCHEME) or {}
+    if (kind, header) != ((current.get("scheme") or "header") if current else "", current.get("param", "")):
+        A.set_login_method(spec, kind, header)
+        st.session_state.agent_runtime = _agent_snapshot()
+
+
+def _set_address(spec: A.ApiSpec, key: str) -> None:
+    """Use the address the user typed. Requests already prepared for the old one are dropped."""
+    address = str(st.session_state[key]).strip().rstrip("/")
+    if address and "://" not in address:
+        address = "https://" + address
+    if A.incomplete_address(address):
+        st.toast("Enter the full address, such as https://your-company.example.com/api.")
+        return
+    spec.base_url = st.session_state[key] = address
+    for name in list(st.session_state):
+        if str(name).endswith("pending_call"):
+            st.session_state[name] = None
+    _log("INFO", "onboarding", f"API address set to {address}")
+
+
+def _render_address(spec: A.ApiSpec) -> None:
+    key = f"api_address::{st.session_state.source}"
+    if key not in st.session_state:
+        st.session_state[key] = spec.base_url or ""
+    st.text_input("API address", key=key, on_change=_set_address, args=(spec, key),
+                  help="Requests go here. Change it if your account has its own address, such as "
+                       "https://your-company.example.com, or if you use a test server.")
+    if A.incomplete_address(spec.base_url):
+        st.warning("The spec doesn't give a complete address. Enter yours to make requests.")
+
+
 def _render_credential_manager(spec: A.ApiSpec) -> None:
     """Always-available, session-only credential controls shared by Chat and API Call."""
     st.subheader("Credentials")
+    if all(A.endpoint_auth_schemes(e.method, e.path) in ([], [A.CHOSEN_SCHEME]) for e in spec.endpoints):
+        _render_login_choice(spec)
     scheme_names = list(dict.fromkeys(
         scheme
         for endpoint in spec.endpoints
         for scheme in A.endpoint_auth_schemes(endpoint.method, endpoint.path)
     ))
+    urls = {urlparse(spec.base_url or "").netloc.lower(): spec.base_url}
+    for endpoint in spec.endpoints:
+        if A.endpoint_auth_schemes(endpoint.method, endpoint.path):
+            url = _endpoint_url(spec, endpoint)
+            urls.setdefault(urlparse(url).netloc.lower(), url)
     all_options = A.credential_options(scheme_names)
     supported = [option for option in all_options if option["supported"]]
     unsupported = [option for option in all_options if not option["supported"]]
     if not scheme_names:
-        st.caption("This API documents no authentication schemes.")
         return
     if not supported:
         st.error("The documented authentication schemes are not supported by the call builder.")
         return
+
+    main_host = next(iter(urls))
+    target_url = spec.base_url
+    if len(urls) > 1:
+        chosen_host = st.selectbox(
+            "API host", list(urls), key=f"credential_manager_host::{main_host}",
+            help="This API serves some endpoints from other hosts. A credential is only sent to the "
+                 "host you save it for, unless you approve another one.",
+        )
+        target_url = urls[chosen_host]
 
     labels = {
         f"{option['label']} — `{option['name']}`": option
@@ -310,14 +453,19 @@ def _render_credential_manager(spec: A.ApiSpec) -> None:
         key=f"credential_manager_scheme::{urlparse(spec.base_url).netloc}",
     )
     option = labels[selected_label]
-    credential_key = _credential_state_key(spec.base_url, option["name"])
+    credential_key = _credential_state_key(target_url, option["name"])
+    # Only the shown field is a widget, and Streamlit drops a widget's value once it isn't drawn.
+    # Re-assigning keeps the credentials saved for the other hosts and methods.
+    for key in list(st.session_state):
+        if str(key).startswith("credential::") and key != credential_key:
+            st.session_state[key] = st.session_state[key]
     st.text_input(
         option["input_label"],
         type="password",
         help=option["help"],
         key=credential_key,
     )
-    credential_host = urlparse(spec.base_url).netloc or spec.base_url
+    credential_host = urlparse(target_url).netloc or target_url
     if st.session_state.get(credential_key):
         st.success(f"Credential available for `{credential_host}`.")
         st.button(
@@ -327,18 +475,56 @@ def _render_credential_manager(spec: A.ApiSpec) -> None:
             args=(credential_key,),
             width="stretch",
         )
+    elif _credential_for(spec, target_url, option["name"])[0]:
+        source = _credential_for(spec, target_url, option["name"])[1]
+        st.info(f"Using your `{source}` credential for `{credential_host}`, as you approved.")
+        st.button("Stop using it there", key=f"revoke::{credential_key}",
+                  on_click=_revoke_credential, args=(credential_host.lower(), option["name"]))
     else:
-        st.warning("No credential saved for this method.")
+        st.caption("⚠️ No credential saved yet. Paste it above and press **Enter**.")
     st.caption("Stored in this browser session only. Never included in Chat, logs, or traces.")
-    if option.get("authorization_url"):
-        st.caption(f"Authorization endpoint: {option['authorization_url']}")
-    if option.get("token_url"):
-        st.caption(f"Token endpoint: {option['token_url']}")
+    if option.get("authorization_url") or option.get("token_url"):
+        with st.popover("Where this API issues tokens"):
+            if option.get("authorization_url"):
+                st.caption(f"Authorization endpoint: {option['authorization_url']}")
+            if option.get("token_url"):
+                st.caption(f"Token endpoint: {option['token_url']}")
     if unsupported:
         st.caption(
             "Unsupported schemes: "
             + ", ".join(option["label"] for option in unsupported)
         )
+
+
+def _clear_remembered() -> None:
+    st.session_state.remembered_calls = []
+
+
+def _render_remembered() -> None:
+    items = M.remembered_items(st.session_state.remembered_calls)
+    with st.expander(f"Remembered from this session ({len(items)})"):
+        if items:
+            st.dataframe(
+                [{"type": i["type"], "name": i["name"] or "(no name)", "id": i["id"],
+                  "from": i["call"]} for i in items],
+                width="stretch", hide_index=True,
+            )
+            st.button("Clear", key="clear_remembered", on_click=_clear_remembered)
+        else:
+            st.caption("Nothing yet. IDs from successful calls appear here.")
+        st.caption(
+            "Kept until you load another API, refresh the page or restart the app. Items deleted "
+            "outside this app may still appear here."
+        )
+        st.caption("This list stays on this computer. The AI model isn't given it, but it can see an ID you "
+                   "type in Chat, or one in a request it reviews.")
+
+
+def _model_label() -> str:
+    active = provider.PROVIDER_STATUS["active"]
+    return (f"DeepSeek ({provider.PROVIDER_STATUS['model']}), an outside service"
+            if active == "deepseek" else
+            f"{provider.PROVIDER_STATUS['model']}, which runs on this computer")
 
 
 def _endpoint_from_label(spec: A.ApiSpec, label: str) -> A.Endpoint:
@@ -384,6 +570,9 @@ def _onboard(source: str) -> None:
             if str(key).startswith("chat_call::"):
                 st.session_state.pop(key, None)
         st.session_state.active_chat_call_id = ""
+        # A different API: nothing said or returned before applies to it.
+        st.session_state.conversation = M.new_conversation()
+        st.session_state.remembered_calls = []
         st.session_state.messages = [{
             "role": "assistant",
             "content": (
@@ -421,31 +610,20 @@ def _onboard(source: str) -> None:
 
 def _render_summary(spec: A.ApiSpec) -> None:
     st.subheader("Loaded API")
-    st.caption(st.session_state.source)
-    st.metric("Endpoints", len(spec.endpoints))
-    st.write(f"**Base URL:** `{spec.base_url or 'not documented'}`")
-    st.write(f"**Auth:** {spec.auth_method or 'not documented'}")
-    provenance = A.SPEC_PROVENANCE or "unknown"
-    if provenance == "scraped":
+    st.write(f"**{len(spec.endpoints)} endpoints** · login: {spec.auth_method or 'not documented'}")
+    if A.SPEC_PROVENANCE == "scraped":
         st.warning("This result was extracted from prose, not parsed from a machine-readable spec.")
-    else:
-        st.success("Parsed from a machine-readable OpenAPI document.")
+    with st.expander("API address and details", expanded=A.incomplete_address(spec.base_url)):
+        _render_address(spec)
+        if A.SPEC_PROVENANCE != "scraped":
+            st.caption("Parsed from a machine-readable OpenAPI document.")
+        st.code(A.spec_coverage(spec), language="text")
 
 
 def _render_chat(spec: A.ApiSpec) -> None:
-    st.subheader("Ask about the API")
     st.caption(
-        "Answers are grounded in the onboarded spec. Live requests can be prepared here inline; "
-        "API Call remains available for standalone testing."
-    )
-    st.info(
-        "Want to make a real request? Use an exact command such as "
-        "`run this: POST /one_off_event_types` or `call GET /users/me`. "
-        "I’ll add an expandable request here with a field for each documented input."
-    )
-    st.warning(
-        "Never paste a password, API key, or access token into chat. "
-        "Add or replace it only in the protected **Credentials** field in the sidebar."
+        f"Ask a question, or make a request with a command such as `call {UI.sample_call(spec)}`. "
+        "Never paste a password or token here. Save it under **Credentials** in the sidebar."
     )
     # Keep the transcript in a container created BEFORE the input. When a new turn is submitted,
     # Streamlit can append its user/assistant bubbles to this earlier container, so the chat input
@@ -478,12 +656,15 @@ def _render_chat(spec: A.ApiSpec) -> None:
                                 namespace=f"chat_call::{call_id}",
                                 origin="chat",
                                 inline=True,
+                                values=message.get("call_values"),
                             )
 
     user_text = st.chat_input("Which endpoint lets me…?")
     if not user_text:
         return
 
+    typed = user_text
+    user_text = redact_chat_text(user_text, _session_secrets())
     st.session_state.messages.append({"role": "user", "content": user_text})
     _log("INFO", "chat", "Question received", characters=len(user_text))
     trace = _start_trace(
@@ -497,6 +678,11 @@ def _render_chat(spec: A.ApiSpec) -> None:
     with transcript:
         with st.chat_message("user"):
             st.markdown(user_text)
+            if user_text != typed:
+                st.warning(
+                    "Something in that message looked like a credential, so it was removed before it "
+                    "was saved or sent to the AI model. Use the **Credentials** field instead."
+                )
         with st.chat_message("assistant"):
             bar = st.progress(0, text="Reading the request")
             status = st.status("Working from the onboarded spec", expanded=True)
@@ -510,38 +696,16 @@ def _render_chat(spec: A.ApiSpec) -> None:
                         last_endpoint=st.session_state.last_endpoint,
                         last_api_exchange=st.session_state.last_api_exchange,
                         list_cursor=st.session_state.list_cursor,
+                        memory=st.session_state.conversation,
+                        remembered=st.session_state.remembered_calls,
                         progress=progress,
                         trace=lambda name, payload: _add_span(trace, name, payload),
                     )
                 writer.flush()
+                M.remember_turn(
+                    st.session_state.conversation, spec, user_text, reply.text, reply.focus)
                 st.session_state.last_endpoint = reply.focus
                 st.session_state.list_cursor = reply.list_cursor
-                if reply.route == "call" and reply.focus is not None:
-                    endpoint_schemes = A.endpoint_auth_schemes(
-                        reply.focus.method,
-                        reply.focus.path,
-                    )
-                    endpoint_auth = _supported_auth_options(endpoint_schemes)
-                    if endpoint_auth:
-                        available = [
-                            option for option in endpoint_auth
-                            if st.session_state.get(
-                                _credential_state_key(spec.base_url, option["name"])
-                            )
-                        ]
-                        if available:
-                            reply.text += (
-                                f"\n\nA {available[0]['label']} is available in this browser "
-                                "session. It will be added only by the HTTP executor."
-                            )
-                        else:
-                            accepted = " or ".join(
-                                option["label"] for option in endpoint_auth
-                            )
-                            reply.text += (
-                                f"\n\nThis endpoint requires {accepted}. Add it in the sidebar "
-                                "**Credentials** field before sending."
-                            )
                 # The semantic index is module-global in agent.py. Save the updated runtime so a
                 # Streamlit rerun or hot reload cannot retain the ApiSpec while silently losing its
                 # schemas/auth/index—the exact state split that produced false "[no request body]".
@@ -553,6 +717,7 @@ def _render_chat(spec: A.ApiSpec) -> None:
                         "kind": "call_request",
                         "call_id": call_id,
                         "call_endpoint": _endpoint_label(reply.focus),
+                        "call_values": reply.values,
                     })
                     st.session_state.active_chat_call_id = call_id
                 st.session_state.messages.append(assistant_message)
@@ -574,6 +739,7 @@ def _render_chat(spec: A.ApiSpec) -> None:
                 message = str(exc)
                 status.update(label="Answer failed", state="error")
                 st.error(message)
+                M.remember_message(st.session_state.conversation, "user", user_text)
                 st.session_state.messages.append({
                     "role": "assistant",
                     "content": f"Turn failed: {message}",
@@ -585,7 +751,7 @@ def _render_chat(spec: A.ApiSpec) -> None:
 def _render_explorer(spec: A.ApiSpec) -> None:
     st.subheader("Endpoint Explorer")
     search_col, method_col = st.columns([3, 1])
-    search = search_col.text_input("Filter endpoints", placeholder="event types, users, POST…")
+    search = search_col.text_input("Filter endpoints", placeholder="part of a path or description")
     methods = sorted({endpoint.method for endpoint in spec.endpoints})
     selected_methods = method_col.multiselect("Methods", methods)
 
@@ -671,6 +837,120 @@ def _call_key(namespace: str, name: str) -> str:
     return f"{namespace}::{name}" if namespace else name
 
 
+def _param_key(namespace: str, endpoint: A.Endpoint, location: str, name: str) -> str:
+    return _call_key(namespace, f"param::{endpoint.method}::{endpoint.path}::{location}::{name}")
+
+
+def _body_key(namespace: str, endpoint: A.Endpoint) -> str:
+    return _call_key(namespace, f"body_v2::{endpoint.method}::{endpoint.path}")
+
+
+def _use_remembered(picker_key: str, field: dict[str, Any], target_key: str) -> None:
+    """Put a chosen ID in the form, where the user sees it before preparing the request."""
+    chosen = st.session_state.get(picker_key)
+    if not chosen:
+        return
+    if field["location"] != "body":
+        st.session_state[target_key] = chosen["value"]
+        return
+    try:
+        body = json.loads(st.session_state.get(target_key) or "{}")
+        if not isinstance(body, dict):
+            raise ValueError
+    except ValueError:
+        st.toast("Fix the JSON body first, then choose the remembered item again.")
+        return
+    UI.set_body_field(body, field["name"], chosen["value"])
+    st.session_state[target_key] = json.dumps(body, indent=2, ensure_ascii=False)
+
+
+def _render_remembered_pickers(endpoint: A.Endpoint, namespace: str) -> None:
+    offers = []
+    for field in UI.call_fields(endpoint):
+        items = M.matching_items(st.session_state.remembered_calls, endpoint, field)
+        if items:
+            offers.append((field, items))
+    if not offers:
+        return
+    st.caption("Fill in an ID from an earlier call.")
+    for field, items in offers:
+        picker_key = _call_key(
+            namespace,
+            f"remembered::{endpoint.method}::{endpoint.path}::{field['location']}::{field['name']}")
+        target_key = (_body_key(namespace, endpoint) if field["location"] == "body"
+                      else _param_key(namespace, endpoint, field["location"], field["name"]))
+        st.selectbox(
+            f"Remembered for {field['name']}",
+            items,
+            index=None,
+            placeholder="Choose an item",
+            format_func=lambda i: f"{i['type']} · {i['name'] or 'no name'} · {i['value']}",
+            key=picker_key,
+            on_change=_use_remembered,
+            args=(picker_key, field, target_key),
+        )
+
+
+def _render_ask_about_result(
+    spec: A.ApiSpec, pending: UI.PreparedCall, raw_result: str, namespace: str
+) -> None:
+    """Send ONE successful result to the model, only when the user clicks."""
+    st.caption(
+        f"The AI model is told only what kind of items came back and how many, plus any name you "
+        f"already typed in Chat. It hasn't seen this response. **Ask AI about this result** sends it "
+        f"and the request you made to {_model_label()}. It may contain account data. Credentials are removed first, and a long "
+        "result is shortened."
+    )
+    label = _endpoint_label(pending.endpoint)
+    question = st.text_input(
+        "Your question about this result", placeholder="Which of these was changed last?",
+        key=_call_key(namespace, f"result_question::{label}"),
+    )
+    if not st.button("Ask AI about this result", key=_call_key(namespace, f"ask_result::{label}")):
+        return
+    trace = _start_trace("ask_about_result", {"endpoint": label, "question": question},
+                         source=st.session_state.source)
+    try:
+        with st.spinner("Reading the result"):
+            answer = UI.ask_about_result(
+                spec, pending, _session_safe_text(raw_result),
+                redact_chat_text(question, _session_secrets()),
+                trace=lambda name, payload: _add_span(trace, name, payload))
+    except Exception as exc:
+        _log("ERROR", "chat", f"Could not ask about the result: {exc}", endpoint=label)
+        _finish_trace(trace, status="error", error=str(exc))
+        st.error(f"Could not ask about this result: {exc}")
+        return
+    _add_chat_message("user", f"About the result of `{label}`: "
+                              f"{question.strip() or 'What does it contain?'}")
+    _add_chat_message("assistant", answer, kind="result_answer")
+    st.session_state.last_endpoint = pending.endpoint
+    M.remember_endpoint(st.session_state.conversation, pending.endpoint)
+    _log("INFO", "chat", "User sent one API result to the model", endpoint=label)
+    _finish_trace(trace, status="ok", output={"message": answer})
+    st.toast("The answer was added to Chat.")
+    st.rerun()
+
+
+def _record_call(spec_endpoint: A.Endpoint, pending: UI.PreparedCall, result: str,
+                 in_chat: bool) -> None:
+    """Remember IDs from a success, or a short redacted note of a failure."""
+    status = UI.parse_http_result(result)["status_code"]
+    if status is not None and 200 <= status < 300:
+        M.remember_success(st.session_state.remembered_calls, spec_endpoint, pending.url,
+                           M.parsed_body(result))
+        M.remember_result(st.session_state.conversation, spec_endpoint, M.parsed_body(result))
+        M.finish_task(st.session_state.conversation)
+    else:
+        M.remember_failure(st.session_state.conversation, _endpoint_label(spec_endpoint), status,
+                           _session_safe_text(result.split("\nBody:", 1)[-1]), in_chat)
+
+
+def _forget_items(items: list[dict[str, str]]) -> None:
+    for item in items:
+        M.forget(st.session_state.remembered_calls, item["id"], item["type"])
+
+
 def _render_call_builder(
     spec: A.ApiSpec,
     *,
@@ -678,30 +958,17 @@ def _render_call_builder(
     namespace: str = "",
     origin: str = "manual",
     inline: bool = False,
+    values: list[dict[str, Any]] | None = None,
 ) -> None:
     pending_key = _call_key(namespace, "pending_call")
     pending_origin_key = _call_key(namespace, "pending_call_origin")
     result_key = _call_key(namespace, "last_call_result")
 
-    if inline:
-        st.caption(
-            "Nothing is sent until you prepare the request, inspect its masked preview, "
-            "and explicitly confirm it."
-        )
-    else:
+    if not inline:
         st.subheader("API Call")
-        st.warning(
-            "Nothing is sent until you prepare the request, inspect its preview, and confirm it."
-        )
-
     if endpoint_override is not None:
         endpoint = endpoint_override
         selected = _endpoint_label(endpoint)
-        st.markdown(f"#### `{selected}`")
-        st.caption(
-            "Linked to Chat: the response and any error guidance will appear directly below "
-            "this request."
-        )
     else:
         labels = [_endpoint_label(endpoint) for endpoint in spec.endpoints]
         default = 0
@@ -727,15 +994,14 @@ def _render_call_builder(
             )
         endpoint = _endpoint_from_label(spec, selected)
         st.caption(
-            "Standalone API Call: results stay on this page. Failed calls can be sent to the "
-            "agent for diagnosis afterward."
+            "Standalone API Call: results stay on this page, and nothing is sent until you confirm."
         )
     params = A.endpoint_params(endpoint.method, endpoint.path)
     info = A.ENDPOINT_SCHEMAS.get((endpoint.method, endpoint.path)) or {}
     if "param_any_of" not in info:
         # Upgrade a schema snapshot created before prose-only cross-parameter constraints were kept.
         info["param_any_of"] = A._parameter_any_of_groups(info.get("notes", ""), params)
-    schemes = A.endpoint_auth_schemes(endpoint.method, endpoint.path)
+    schemes = A.auth_choices(endpoint.method, endpoint.path)
     spec_auth = (spec.auth_method or "").strip()
     spec_requires_auth = spec_auth.lower() not in {
         "", "none", "none documented", "no auth", "not documented",
@@ -750,15 +1016,23 @@ def _render_call_builder(
     supported_auth = [option for option in auth_options if option["supported"]]
     unsupported_auth = [option for option in auth_options if not option["supported"]]
     selected_auth: dict[str, Any] | None = None
-    token_key = ""
+    send_auth = True
+    endpoint_url = _endpoint_url(spec, endpoint)
+    given = {(v["location"], v["name"]): v for v in values or []}
+    main_host = urlparse(spec.base_url or "").netloc.lower()
+    offered = urlparse(endpoint_url).netloc.lower() != main_host and any(
+        st.session_state.get(f"credential::{main_host}::{name}") for name in schemes)
+    for auth_option in A.credential_options(
+            A.endpoint_auth_schemes(endpoint.method, endpoint.path)):
+        _render_credential_offer(spec, endpoint_url, auth_option["name"],
+                                 _call_key(namespace, _endpoint_label(endpoint)))
+    _render_remembered_pickers(endpoint, namespace)
 
     with st.form(_call_key(namespace, "prepare_call_form")):
-        if not inline:
-            st.markdown(f"#### `{endpoint.method} {endpoint.path}`")
-        st.markdown("#### Authentication")
+        about = st.popover("ℹ️ About this request")
         if requires_auth:
             if schemes:
-                st.info(A.auth_instructions(endpoint.method, endpoint.path))
+                about.caption(A.auth_instructions(endpoint.method, endpoint.path))
                 if supported_auth:
                     option_labels = {
                         f"{option['label']} — `{option['name']}`": option
@@ -784,12 +1058,8 @@ def _render_call_builder(
                         selected_auth = option_labels[selected_label]
                     else:
                         selected_auth = supported_auth[0]
-                        st.markdown(f"**Method:** {selected_auth['label']}")
 
-                    token_key = _credential_state_key(
-                        spec.base_url,
-                        selected_auth["name"],
-                    )
+                    token_key = _credential_state_key(endpoint_url, selected_auth["name"])
                     # Preserve a credential already entered before storage became host-scoped.
                     legacy_token_key = (
                         f"credential::{endpoint.method}::{endpoint.path}::"
@@ -800,14 +1070,28 @@ def _render_call_builder(
                         and st.session_state.get(legacy_token_key)
                     ):
                         st.session_state[token_key] = st.session_state[legacy_token_key]
-                    if st.session_state.get(token_key):
-                        st.success(
-                            "Credential available. The HTTP executor will add it only when sending."
-                        )
-                    else:
+                    needed = [selected_auth["name"], *A.auth_companions(
+                        endpoint.method, endpoint.path, selected_auth["name"])]
+                    absent = [option["label"] for option in A.credential_options(needed)
+                              if not _credential_for(spec, endpoint_url, option["name"])[0]]
+                    if len(needed) > 1:
+                        st.info(f"This endpoint needs {len(needed)} credentials together. Add each one "
+                                "in the sidebar by switching the **Authentication method** there.")
+                    if absent and info.get("auth_optional"):
+                        send_auth = False
+                        st.info("Login is optional here. With no credential saved, the request is sent "
+                                "without one.")
+                    elif not absent:
+                        st.caption(f"✅ {selected_auth['label']} saved. It is added only when sending.")
+                    elif not offered:
+                        host = urlparse(endpoint_url).netloc.lower()
+                        elsewhere = host != urlparse(spec.base_url or "").netloc.lower()
                         st.warning(
-                            "No credential saved for this method. Add it in the sidebar "
-                            "**Credentials** field before sending."
+                            f"Add your {selected_auth['label']} under **Credentials** in the sidebar before "
+                            "sending." + (f" This request goes to `{host}`, so choose that under **API host**, "
+                                          "or save your main one and I'll offer to use it."
+                                          if elsewhere else "")
+                            + (f" Missing: {', '.join(absent)}." if len(needed) > 1 else "")
                         )
                 if unsupported_auth:
                     st.warning(
@@ -823,13 +1107,21 @@ def _render_call_builder(
         else:
             st.caption("The spec documents no authentication requirement for this endpoint.")
 
-        st.markdown("#### Request inputs")
         if info.get("notes"):
-            st.info(f"Documented behavior: {info['notes']}")
+            about.markdown(A.shorten_notes(info["notes"], 1_500, single=True))
         for group in info.get("param_any_of") or []:
             names = " or ".join(f"`{name}`" for name in group.get("names") or [])
             location = f" {group['in']}" if group.get("in") else ""
             st.warning(f"Required choice: provide at least one{location} parameter: {names}.")
+        pointed = {k: v for k, v in given.items() if v.get("item")}
+        if pointed:
+            st.warning("**Please check this ID:** " + "; ".join(
+                f"`{v['name']}` = `{v['value']}` ({v['item']})" for v in pointed.values())
+                + ". I filled it in from an earlier result, because you referred to it.")
+        if len(given) > len(pointed):
+            st.caption("Filled in from what you wrote: " + "; ".join(
+                f"`{v['name']}` = {UI.param_input_text(v['value'])}"
+                + (" (earlier message)" if v["earlier"] else "") for k, v in given.items() if k not in pointed))
 
         path_values: dict[str, str] = {}
         query_values: dict[str, str] = {}
@@ -849,7 +1141,8 @@ def _render_call_builder(
         # A templated path is itself definitive evidence that the user must supply a value. Some
         # specs omit the matching parameter object, so never make the UI depend on that metadata.
         ordered_params: list[dict[str, Any]] = []
-        for name in dict.fromkeys(re.findall(r"{([^}]+)}", endpoint.path)):
+        path_names = re.findall(r"{([^}]+)}", A.url_path(endpoint.path))
+        for name in dict.fromkeys(path_names):
             ordered_params.append(
                 params_by_location_name.get(("path", name))
                 or {
@@ -862,17 +1155,17 @@ def _render_call_builder(
         ordered_params.extend(
             param for param in params
             if (param.get("in"), param.get("name")) not in {
-                ("path", name) for name in re.findall(r"{([^}]+)}", endpoint.path)
+                ("path", name) for name in path_names
             }
         )
 
-        for param in ordered_params:
+        def render_param(param: dict[str, Any]) -> None:
             location = param["in"]
             if location not in destinations:
-                continue
+                return
             key = (location, param["name"])
             if key in rendered_params:
-                continue
+                return
             rendered_params.add(key)
             any_of = next(
                 (
@@ -891,38 +1184,100 @@ def _render_call_builder(
                 hint += f" Expected format: {param_format}."
             if location == "query" and str(param.get("type") or "").startswith("array"):
                 hint += " Separate multiple values with commas."
+            if A.takes_object(param):
+                hint += ' For several conditions, write JSON, such as {"gte": 100}.'
             # Only a documented default is a real value. A sample ("marker", "client_id") is shown as
             # a hint: prefilled, it was sent as if the user had chosen it.
             sample = UI.param_input_text(param.get("example"))
+            # The starting value goes through session state, not `value=`, because the remembered-item
+            # picker writes to the same key.
+            param_key = _param_key(namespace, endpoint, location, param["name"])
+            if param_key not in st.session_state:
+                st.session_state[param_key] = UI.param_input_text(
+                    given[key]["value"] if key in given else param.get("default"))
             value = st.text_input(
                 f"{param['name']} · {location} · {required}"
                 + (f" · {param_format}" if param_format else ""),
-                value=UI.param_input_text(param.get("default")),
                 placeholder=f"e.g. {sample}" if sample else None,
                 help=hint,
-                key=_call_key(
-                    namespace,
-                    f"param::{endpoint.method}::{endpoint.path}::{location}::{param['name']}",
-                ),
+                key=param_key,
             )
-            destinations[location][param["name"]] = UI.parse_param_input(param, value)
+            destinations[location][param["name"]] = value
+
+        def is_optional(param: dict[str, Any]) -> bool:
+            """Folded away: not required, not one of a required choice, and not given in Chat."""
+            return not (param.get("required") or param["in"] == "path"
+                        or (param["in"], param["name"]) in given
+                        or any(param["name"] in (group.get("names") or [])
+                               for group in info.get("param_any_of") or []))
+
+        for param in ordered_params:
+            if not is_optional(param):
+                render_param(param)
 
         body_text = ""
+        uploads: dict[str, list[A.FilePart]] = {}
         if info.get("request") is not None:
-            body_default = UI.request_body_example(endpoint)
-            st.caption(
-                "This endpoint sends a JSON request body. The starter below contains only fields "
-                "the spec marks required; add optional fields only when you need them."
-            )
-            body_text = st.text_area(
-                "JSON request body" + (" · required" if info.get("body_required") else " · optional"),
-                value=json.dumps(body_default if body_default is not None else {}, indent=2),
-                height=240,
-                key=_call_key(
-                    namespace,
-                    f"body_v2::{endpoint.method}::{endpoint.path}",
-                ),
-            )
+            content_type = info.get("content_type") or A.JSON_TYPE
+            mode = A.body_mode(content_type, info["request"])
+            file_inputs = A.file_fields(info["request"])
+            if mode == "raw":
+                file_inputs = {"file": False}
+            if not mode:
+                st.error(f"This endpoint expects {content_type}, which the app can't send.")
+            about.caption(f"The app sends the body as `{content_type}`.")
+            other_fields = set(A._object_properties(info["request"])) - set(file_inputs)
+            if mode == "json" or (mode in ("form", "multipart") and other_fields):
+                body_key = _body_key(namespace, endpoint)
+                starter = UI.request_body_example(endpoint, values)
+                if body_key not in st.session_state:
+                    st.session_state[body_key] = json.dumps(
+                        starter if starter is not None else {}, indent=2, ensure_ascii=False)
+                blanks = UI.blank_fields(info["request"], starter)
+                to_type = [name for name in blanks if name not in file_inputs]
+                if to_type:
+                    help_for = UI.blank_help(info["request"], to_type)
+                    st.markdown("**To fill in**\n" + "".join(
+                        f"\n- `{name}`" + (f": {UI.short_note(help_for[name])}" if help_for[name] else "")
+                        for name in to_type))
+                body_text = st.text_area(
+                    "Request body (JSON)" + ("" if blanks or info.get("body_required") else " · optional"),
+                    height=min(400, max(110, 26 * (st.session_state[body_key].count("\n") + 1) + 30)),
+                    key=body_key,
+                    help="Starts with the required fields only. **About this request** lists every field "
+                         "you can add.",
+                )
+                notes = A.body_notes(info["request"])
+                if notes:
+                    about.markdown("**What each field means**")
+                    # A list, not a table: table cells cut long notes off.
+                    about.container(height=320).markdown("\n".join(
+                        f"- **`{n['field']}`** ({'required' if n['required'] else 'optional'}) "
+                        + (A.describe_field(n["note"], n["sample"], n["choices"]) or "*no note*")
+                        for n in sorted(notes, key=lambda n: not n["required"])))
+                    about.caption("From the API's own documentation.")
+            if mode in ("multipart", "raw"):
+                needed = set(A._object_required(info["request"]))
+                for name, several in file_inputs.items():
+                    picked = st.file_uploader(
+                        ("Choose a file" if name == "file" else f"Choose a file for {name}") + " · "
+                        + ("required" if name in needed or mode == "raw" else "optional"),
+                        accept_multiple_files=several,
+                        key=_call_key(
+                            namespace, f"file::{endpoint.method}::{endpoint.path}::{name}"),
+                    )
+                    chosen = picked if several else [picked] if picked else []
+                    uploads[name] = [
+                        A.FilePart(f.name, f.getvalue(), f.type or "application/octet-stream")
+                        for f in chosen or []
+                    ]
+
+        folded = [param for param in ordered_params
+                  if is_optional(param) and param["in"] in destinations]
+        if folded:
+            with st.expander(f"Optional settings ({len(folded)})"):
+                for param in folded:
+                    render_param(param)
 
         prepared = st.form_submit_button(
             "Prepare request",
@@ -940,11 +1295,15 @@ def _render_call_builder(
                 "query_values": query_values,
                 "header_values": header_values,
                 "cookie_values": cookie_values,
-                "body": body_text,
+                "body": redact_body_text(body_text),
+                "files": {name: [p.label() for p in parts] for name, parts in uploads.items()},
             },
             source=st.session_state.source,
         )
         try:
+            for param in ordered_params:
+                if param["in"] == "query" and param["name"] in query_values:
+                    query_values[param["name"]] = UI.parse_param_input(param, query_values[param["name"]])
             body = json.loads(body_text) if body_text.strip() else None
             pending = UI.prepare_call(
                 endpoint,
@@ -954,8 +1313,9 @@ def _render_call_builder(
                 header_values=header_values,
                 cookie_values=cookie_values,
                 body=body,
+                files=uploads,
                 include_auth=True,
-                auth_required=requires_auth,
+                auth_required=requires_auth and send_auth,
                 auth_scheme=selected_auth["name"] if selected_auth else "",
             )
             st.session_state[pending_key] = pending
@@ -965,7 +1325,7 @@ def _render_call_builder(
             _finish_trace(
                 prepare_trace,
                 status="ok",
-                output={"masked_request_preview": pending.preview()},
+                output={"masked_request_preview": pending.model_view()},
             )
         except Exception as exc:
             st.session_state[pending_key] = None
@@ -976,7 +1336,7 @@ def _render_call_builder(
     pending: UI.PreparedCall | None = st.session_state.get(pending_key)
     if pending is None:
         return
-    if not hasattr(pending, "auth_scheme"):
+    if not hasattr(pending, "extra_auth"):
         st.session_state[pending_key] = None
         st.info("The call builder was updated. Prepare the request once more.")
         return
@@ -984,20 +1344,29 @@ def _render_call_builder(
         st.info("The prepared request belongs to another endpoint. Prepare this endpoint to replace it.")
         return
 
-    st.markdown("#### Credential-safe preview")
-    st.caption(
-        "This is the complete assembled HTTP request. It combines the URL, parameters, headers, "
-        "credential placeholder, and JSON body for final review."
-    )
+    st.markdown("**Check, then send**")
     st.code(pending.preview(), language="http")
-    token_key = (
-        _credential_state_key(pending.url, pending.auth_scheme)
-        if pending.auth_scheme else ""
+    # Only for IDs still in the request: the user may have changed them.
+    unchecked = [v for v in given.values() if v.get("item")
+                 and re.search(rf"(?<!\w){re.escape(str(v['value']))}(?!\w)", pending.preview())]
+    unnamed = UI.extension_warning(pending)
+    if unnamed:
+        st.warning(unnamed)
+    if unchecked:
+        st.warning("**Check before sending:** " + "; ".join(
+            f"`{v['name']}` is `{v['value']}`, the {v['item']}" for v in unchecked)
+            + ". Is that the right one?")
+    credential, credential_source = (
+        _credential_for(spec, pending.url, pending.auth_scheme)
+        if pending.auth_scheme else ("", "")
     )
-    credential = st.session_state.get(token_key, "") if token_key else ""
-    missing_credential = pending.needs_credential and not credential
+    if credential and credential_source != pending.host.lower():
+        st.info(f"Your `{credential_source}` credential will be sent to `{pending.host}`, as you "
+                "approved.")
+    extra = [_credential_for(spec, pending.url, name)[0] for name in pending.extra_auth]
+    missing_credential = pending.needs_credential and not all([credential, *extra])
     if missing_credential:
-        st.warning("Enter the documented credential before sending.")
+        st.caption("⚠️ Save the credential first. Then you can send this.")
 
     confirmed = st.checkbox(
         "I understand this sends a real request to the API.",
@@ -1022,7 +1391,7 @@ def _render_call_builder(
             "execute_api_call",
             {
                 "endpoint": _endpoint_label(endpoint),
-                "masked_request_preview": pending.preview(),
+                "masked_request_preview": pending.model_view(),
                 "origin": "chat" if return_to_chat else "manual",
             },
             source=st.session_state.source,
@@ -1030,13 +1399,14 @@ def _render_call_builder(
         bar = st.progress(15, text="Sending request")
         _add_span(call_trace, "http_request", {
             "method": pending.endpoint.method,
-            "url": pending.preview().splitlines()[0],
-            "masked_preview": pending.preview(),
+            "url": pending.model_view().splitlines()[0],
+            "masked_preview": pending.model_view(),
         })
         started = time.perf_counter()
         chat_update = ""
         try:
-            result = UI.execute_call(pending, credential)
+            result = (UI.execute_call(pending, credential, extra) if extra
+                      else UI.execute_call(pending, credential))
             st.session_state[result_key] = result
             safe_result = _session_safe_text(result)
             first_line = result.splitlines()[0] if result else "No result"
@@ -1047,6 +1417,7 @@ def _render_call_builder(
                 "output": result,
                 "duration_ms": round((time.perf_counter() - started) * 1000, 2),
             })
+            _record_call(endpoint, pending, result, return_to_chat)
             if return_to_chat:
                 summary = UI.api_result_chat_message(pending, safe_result)
                 if request_succeeded:
@@ -1085,7 +1456,7 @@ def _render_call_builder(
                         )
             st.session_state.last_api_exchange = {
                 "endpoint": _endpoint_label(endpoint),
-                "masked_request_preview": pending.preview(),
+                "masked_request_preview": pending.model_view(),
                 "response": safe_result,
                 "status_code": UI.parse_http_result(result)["status_code"],
                 "origin": "chat" if return_to_chat else "manual",
@@ -1096,11 +1467,8 @@ def _render_call_builder(
             }
             if return_to_chat:
                 st.session_state.last_endpoint = endpoint
-                st.session_state.messages.append({
-                    "role": "assistant",
-                    "content": chat_update,
-                    "kind": "api_result",
-                })
+                M.remember_endpoint(st.session_state.conversation, endpoint)
+                _add_chat_message("assistant", chat_update, kind="api_result")
             bar.progress(100, text="Request completed")
             trace_output = {"response": result}
             if chat_update:
@@ -1122,6 +1490,7 @@ def _render_call_builder(
             bar.progress(100, text="Request failed")
             failure_result = f"Request failed: {exc}"
             st.session_state[result_key] = failure_result
+            _record_call(endpoint, pending, failure_result, return_to_chat)
             _log("ERROR", "api_call", str(exc), endpoint=_endpoint_label(endpoint))
             _add_span(call_trace, "http_response", {
                 "error": str(exc),
@@ -1131,7 +1500,7 @@ def _render_call_builder(
                 chat_update = UI.api_result_chat_message(pending, failure_result)
             st.session_state.last_api_exchange = {
                 "endpoint": _endpoint_label(endpoint),
-                "masked_request_preview": pending.preview(),
+                "masked_request_preview": pending.model_view(),
                 "response": _session_safe_text(failure_result),
                 "status_code": None,
                 "origin": "chat" if return_to_chat else "manual",
@@ -1142,11 +1511,8 @@ def _render_call_builder(
             }
             if return_to_chat:
                 st.session_state.last_endpoint = endpoint
-                st.session_state.messages.append({
-                    "role": "assistant",
-                    "content": chat_update,
-                    "kind": "api_result",
-                })
+                M.remember_endpoint(st.session_state.conversation, endpoint)
+                _add_chat_message("assistant", chat_update, kind="api_result")
             _finish_trace(
                 call_trace,
                 status="error",
@@ -1192,6 +1558,8 @@ def _render_call_builder(
                     indent=2,
                 )
                 st.code(pretty_body, language="json", wrap_lines=True, height=500)
+            elif parsed_result["is_html"]:
+                st.info(f"{A.HTML_NOTICE} Its source is in the **Raw response** tab.")
             else:
                 st.code(
                     parsed_result["body_text"] or "(empty response body)",
@@ -1201,6 +1569,18 @@ def _render_call_builder(
                 )
         with raw_tab:
             st.code(raw_result, language="text", wrap_lines=True, height=500)
+
+        succeeded = status_code is not None and 200 <= status_code < 300
+        if succeeded and not parsed_result["is_html"] and parsed_result["body_text"].strip():
+            _render_ask_about_result(spec, pending, raw_result, namespace)
+        if status_code == 404:
+            gone = M.items_used_in(st.session_state.remembered_calls, pending.url, pending.body)
+            if gone:
+                names = ", ".join(f"{i['type']} {i['name'] or i['id']}" for i in gone)
+                st.warning(f"The API didn't find something this request used. It may have been "
+                           f"deleted: {names}.")
+                st.button("Remove from the remembered list", on_click=_forget_items, args=(gone,),
+                          key=_call_key(namespace, f"forget::{_endpoint_label(endpoint)}"))
 
         exchange = st.session_state.get("last_api_exchange") or {}
         manual_failure = (
@@ -1226,7 +1606,7 @@ def _render_call_builder(
                     "diagnose_api_call",
                     {
                         "endpoint": _endpoint_label(pending.endpoint),
-                        "masked_request_preview": pending.preview(),
+                        "masked_request_preview": pending.model_view(),
                         "response": _session_safe_text(raw_result),
                     },
                     source=st.session_state.source,
@@ -1273,11 +1653,12 @@ def _render_call_builder(
                         f"Manual error review unavailable: {review_exc}",
                         endpoint=_endpoint_label(pending.endpoint),
                     )
-                st.session_state.messages.append({
-                    "role": "assistant",
-                    "content": chat_update,
-                    "kind": "api_result",
-                })
+                _add_chat_message("assistant", chat_update, kind="api_result")
+                M.remember_endpoint(st.session_state.conversation, pending.endpoint)
+                for failure in st.session_state.conversation["failures"]:
+                    if failure["endpoint"] == _endpoint_label(pending.endpoint):
+                        failure["available"] = True      # the user chose to share this one
+                        break
                 st.session_state.last_endpoint = pending.endpoint
                 st.session_state.last_api_exchange["available_to_chat"] = True
                 st.session_state.last_api_exchange["origin"] = "manual_promoted"
@@ -1331,6 +1712,8 @@ def _trace_category(trace: dict[str, Any]) -> str:
         "chat_turn": "Chat",
         "prepare_api_call": "API calls",
         "execute_api_call": "API calls",
+        "diagnose_api_call": "Chat",
+        "ask_about_result": "Chat",
     }.get(trace.get("name", ""), "Other")
 
 
@@ -1533,6 +1916,7 @@ def _render_logs() -> None:
 
 
 _init_state()
+protect(_session_secrets())      # checked again in front of every model call
 
 # Confirm the LLM backend ONCE per browser session (a rerun happens on every interaction, and
 # probing each time would bill an API call per click). A fallback to the local 7B model is logged
@@ -1571,12 +1955,27 @@ if st.session_state.spec is not None:
         )
         _log("WARNING", "runtime", st.session_state.runtime_notice)
 
+
+def _render_model_status(badge, notice) -> None:
+    with badge.container():
+        if provider.PROVIDER_STATUS["fell_back"]:
+            st.warning("**Model fallback in effect**\n\n" + provider.PROVIDER_STATUS["reason"])
+        else:
+            st.caption(provider.status_line())
+    with notice.container():
+        local = provider.PROVIDER_STATUS["active"] != "deepseek"
+        if local:
+            st.caption("The AI model runs locally with Ollama, so what it reads stays on this computer.")
+        else:
+            st.caption("Your chat, the API docs and requests that fail may be sent to DeepSeek, an outside "
+                       "service. Saved credentials never are.")
+        with st.popover("What the AI model can see"):
+            st.markdown(UI.PRIVACY_DETAILS)
+
+
 with st.sidebar:
     st.title("🔌 API Onboarding")
-    if provider.PROVIDER_STATUS["fell_back"]:
-        st.warning("**Model fallback in effect**\n\n" + provider.PROVIDER_STATUS["reason"])
-    else:
-        st.caption(provider.status_line())
+    model_badge = st.empty()
     source_input = st.text_input(
         "Docs URL or local spec path",
         value=st.session_state.source,
@@ -1595,26 +1994,18 @@ with st.sidebar:
     if st.session_state.spec:
         st.divider()
         _render_summary(st.session_state.spec)
-        with st.expander("Parse coverage"):
-            st.code(A.spec_coverage(st.session_state.spec), language="text")
         st.divider()
         _render_credential_manager(st.session_state.spec)
+        # Filled at the end of the run, so it includes the call that was just made.
+        remembered_slot = st.container()
     st.divider()
-    if provider.PROVIDER_STATUS["active"] == "deepseek":
-        st.caption(
-            "Questions, API docs and failed API responses may be sent to DeepSeek. "
-            "Credentials are never sent to the language model."
-        )
-    else:
-        st.caption(
-            "The language model runs locally with Ollama. "
-            "Credentials are never sent to it."
-        )
-
-st.title("SaaS API Onboarding Agent")
-st.write("Read an API spec, find the right endpoint, inspect its schema, and prepare grounded calls.")
+    privacy_notice = st.empty()
+_render_model_status(model_badge, privacy_notice)
+model_at_start = provider.PROVIDER_STATUS["active"]
 
 if st.session_state.spec is None:
+    st.title("SaaS API Onboarding Agent")
+    st.write("Read an API spec, find the right endpoint, inspect its schema, and prepare grounded calls.")
     if st.session_state.runtime_notice:
         st.warning(st.session_state.runtime_notice)
     st.info("Enter an API documentation URL or local OpenAPI file in the sidebar to begin.")
@@ -1645,3 +2036,10 @@ else:
         _render_call_builder(spec)
     with logs_tab:
         _render_logs()
+    with remembered_slot:
+        _render_remembered()
+
+# The model can change in the middle of a turn. Correct the sidebar in the same run.
+if provider.PROVIDER_STATUS["active"] != model_at_start:
+    _log("WARNING", "provider", provider.status_line(), reason=provider.PROVIDER_STATUS["reason"])
+    _render_model_status(model_badge, privacy_notice)
