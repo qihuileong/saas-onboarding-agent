@@ -5,7 +5,8 @@
 Give it a docs link or an OpenAPI spec, and you can:
 - **Ask in plain English:** "which endpoint lets me update a meeting?"
 - **Explore** every endpoint, with its inputs and example payloads
-- **Build and send a real request**, reviewing exactly what will be sent first
+- **Build and send a real request**, including file uploads, reviewing exactly what will be sent first
+- **Have a conversation:** say "create a folder named Reports", then "yes, do it", and the form is filled in for you
 
 *Actively in development and testing.*
 
@@ -62,15 +63,15 @@ Sending all 594 Stripe operations would take about **394K tokens** per question.
 
 *Trade-off:* if search misses the right endpoint, the model never sees it.
 
-### 5. A person approves every real request in the browser app.
+### 5. A person approves every real request.
 
-You see the exact request before it's sent. Credentials never reach the model, and are hidden in previews and logs.
+You see the exact request before it's sent. Saved credentials never reach the model, and are hidden in previews and logs.
 
 *Trade-off:* one extra click, in exchange for no surprise changes to a live account.
 
 ### 6. Start local, then move to a stronger model.
 
-The first version ran entirely on a 7B model on my own machine: free and private, but unreliable and short on context. I moved the reasoning to DeepSeek and kept the local model as a backup. Switching to the backup is always announced, because a weaker model sounds just as confident.
+The first version ran entirely on a 7B model on my own machine: free and private, but unreliable and short on context. I moved the reasoning to DeepSeek and kept the local model as a backup. If DeepSeek stops working, even mid-conversation, the app switches to the backup and always says so, because a weaker model sounds just as confident.
 
 *Trade-off:* prompts now leave the machine, so fully local mode is still an option.
 
@@ -90,17 +91,17 @@ To use DeepSeek, add `DEEPSEEK_API_KEY=...` to a `.env` file. Without a key, eve
 
 Prefer the terminal? Run `uv run python agent.py`.
 
-> **Privacy:** with DeepSeek on, your questions, the API docs and failed API responses may be sent to DeepSeek. Credentials are not. Set `LLM_PROVIDER=ollama` to keep prompts on your machine.
+> **Privacy:** with DeepSeek on, your chat, the API docs and failed requests may be sent to DeepSeek. For a successful request it gets one line (such as "returned 12 files"); the full response and your request go only if you click **Ask AI about this result**. Saved credentials and file contents are never sent. The app's sidebar has the full list. Set `LLM_PROVIDER=ollama` to keep prompts on your machine.
 
 ## Current limits
 
 - Works best with an OpenAPI spec; reading plain web pages is less reliable
-- Sends JSON requests only, with no file uploads or form data yet
+- Sends JSON, form data and file uploads, but not XML
 - Sessions aren't saved after a restart
 
 ## Tests
 
-Six offline test suites cover parsing, answer checking, credentials and the full browser flow, using real Calendly and Box specs. Commands and design notes are in [CLAUDE.md](CLAUDE.md).
+Eleven offline test suites cover parsing, answer checking, conversation memory, credentials and the full browser flow, using real Calendly and Box specs. A separate live suite checks real answers on both models. Commands and design notes are in [CLAUDE.md](CLAUDE.md).
 
 ## Tech stack
 

@@ -136,7 +136,7 @@ def audit(name, path):
         for code, r in (op.get("responses") or {}).items():
             r = A._deref(r) or {}
             if str(code).startswith("2") and isinstance(r, dict):
-                if (r.get("schema") or (r.get("content") or {})) and info.get("response") is None:
+                if (r.get("schema") or any((c or {}).get("schema") for c in (r.get("content") or {}).values())) and info.get("response") is None:
                     note("HIGH", name, "2xx response schema in spec but not captured",
                          f"{m} {p} ({code}) - the endpoint would appear to return nothing")
                 break
@@ -150,6 +150,8 @@ def audit(name, path):
                     ((item.get("parameters") or []) + (op.get("parameters") or []))]:
             if prm.get("in") in ("body", "formData") or not prm.get("name"):
                 continue
+            if prm.get("in") == "header" and prm["name"].lower() == "content-type":
+                continue      # OpenAPI says to ignore it: it follows from the request body
             g = got.get(prm["name"])
             if not g:
                 note("HIGH", name, "parameter dropped", f"{m} {p}: {prm['name']}")

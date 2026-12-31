@@ -8,6 +8,10 @@ by default and falls back to a local Ollama model; retrieval embeddings are alwa
 ## How to run
 - `uv run streamlit run streamlit_app.py` — the browser UI: onboard with staged progress, chat
   against the spec, inspect endpoints, prepare/confirm real calls, and view/download redacted logs.
+- `uv run python tests/run.py` — **use this while working**: only the suites for files changed since they last
+  passed, side by side, printing only failures. `full` before a commit or push, `live` before a release or after
+  changing a prompt (paid DeepSeek calls). Every new suite must be listed in its `COVERS`; it refuses to run
+  otherwise. Read a log only when a suite fails.
 - `uv run python tests/test_call_fidelity.py [spec ...]` — audit that the parser keeps everything a
   real HTTP call needs (auth placement, bodies, media types, constraints). Defaults to
   `tests/fixtures/`; non-zero exit on a HIGH finding.
@@ -19,8 +23,16 @@ by default and falls back to a local Ollama model; retrieval embeddings are alwa
   `uv run python tests/test_streamlit_workflows.py` — network-free service and browser-journey
   regressions, including auth variants, credential lifecycle/redaction, reruns, and call handoff.
 - `uv run python tests/test_mention_check.py` — output-side endpoint verification. Network-free.
-- `uv run python tests/test_live_agent_journeys.py` — local embeddings + real model answers against
-  the pinned Calendly spec. It uses whichever chat backend is configured, so with a DeepSeek key it
+- `uv run python tests/test_conversation.py` — Chat memory, intent, values read from Chat, remembered
+  IDs, redaction, and DeepSeek failing mid-session. Network-free; model answers are scripted.
+- `uv run python tests/test_request_building.py` — `#` paths, list styles, forms/uploads, web-page
+  responses, and the terminal's confirmation. Network-free.
+- `uv run python tests/test_general_apis.py` — conventions Box and Calendly don't use (OpenAPI 3.1,
+  several credentials, Basic, no documented login, company addresses, filter objects, other ID styles)
+  and the time limits. Network-free apart from a fake Ollama on localhost.
+- `uv run python tests/test_streamlit_sessions.py` — the same features as browser journeys. Network-free.
+  The suites are independent, so run them at the same time.
+- `uv run python tests/test_live_agent_journeys.py` — local embeddings + real model answers against the pinned Calendly and Box specs. Passed on both backends 2026-12-31. It uses whichever chat backend is configured, so with a DeepSeek key it
   makes paid DeepSeek calls; set `LLM_PROVIDER=ollama` to exercise the local model.
 - `uv run python agent.py` — the interactive agent (the main program). Type a docs URL **or a local
   spec path** (`C:\...\openapi.json`, `./spec.yaml`, `file://...`; JSON or YAML), ask it to
@@ -59,11 +71,15 @@ by default and falls back to a local Ollama model; retrieval embeddings are alwa
   text **and** same-host links) and `crawl` (BFS over same-section doc pages).
 - **provider.py** — owns every model construction: DeepSeek-or-Ollama selection, the live probe,
   and the sticky, announced fallback. No other module builds a model.
+- **session_memory.py** — what one browser session remembers: the conversation (sent to the model) and
+  IDs from successful responses (the list is never sent). Plain dicts in Streamlit session state, never on disk.
+- **redaction.py** — every credential-redaction rule, for logs, traces, prompts and Chat messages.
 
 ## Models
 **`provider.py` owns every model construction** — no other module builds one. Chat goes to DeepSeek
-when configured and to local Ollama otherwise; embeddings are always local. The live check runs once,
-at startup: if DeepSeek fails later in a session, that turn errors rather than falling back.
+when configured and to local Ollama otherwise; embeddings are always local. The live check runs once at
+startup. If DeepSeek fails later, `agent._with_failover()` retries a temporary failure once, then moves
+to Ollama for the rest of the process (see "A model fallback must announce itself").
 - Env: `LLM_PROVIDER` (`auto` default | `deepseek` | `ollama`), `DEEPSEEK_API_KEY`,
   `DEEPSEEK_MODEL` (default `deepseek-v4-flash`), `OLLAMA_MODEL` (default `qwen2.5:7b`).
   Read from `.env` at the repo root, which is gitignored.
@@ -90,8 +106,8 @@ at startup: if DeepSeek fails later in a session, that turn errors rather than f
   entire session with its transcript. Credentials are redacted from both, but trace bundles can
   contain API/user data and must be reviewed before sharing. Langfuse can later persist/evaluate the
   same spans; it does not replace application progress/error logs.
-- **Response truncation is a model-context boundary, not a browser boundary.** Tool/CLI calls keep
-  `_do_http_call`'s 500-character default so a response cannot flood the model context. The
+- **Response truncation is a model-context boundary, not a browser boundary.** The tool-agent gets at
+  most 500 redacted characters of a failure, and only the status of a success. The
   Streamlit call builder passes `response_limit=None`: the full result is rendered locally, must
   remain valid JSON for pretty rendering, and may be inspected in full. A failed-call review sends the
   endpoint's documentation, the masked request and a redacted response excerpt (max 6,000 characters)
@@ -159,6 +175,35 @@ at startup: if DeepSeek fails later in a session, that turn errors rather than f
   `chat_model()` re-resolves, sees a key present, and hands back a client on the dead backend,
   erasing the fallback it just recorded. An explicit `LLM_PROVIDER=ollama` is a *choice*, not a
   degrade, and is reported without the warning.
+  **Mid-session:** every model call goes through `agent._with_failover()`. `provider.failure_kind()`
+  separates temporary, unavailable and our-own-bad-request errors; the last is raised, because a
+  fallback would hide the bug. After switching it raises `BackendSwitched` instead of re-sending, since
+  the prompt was sized for 1M tokens: `answer_question()` and the REPL run the whole turn again, so
+  candidates, trees and history are all rebuilt smaller. Answering has no side effects, so that is safe.
+  The tool-agent does have side effects, so `run_turn` resumes from its last checkpoint instead.
+- **Chat remembers the conversation; code remembers the facts.** Recent messages go to the model word
+  for word. Past `history_chars` for the active model, `session_memory.compact()` folds older ones into a
+  running summary. Documentation is measured first and history gets what is left. The endpoint in focus,
+  endpoints discussed, IDs and values never come from the summary. Messages are redacted before they are
+  stored.
+- **The model reads intent; code decides.** Plain commands ("call it", "yes, do it") are matched by
+  `agent.wants_call()`, which ignores values, so a folder called "new test folder" is not a command.
+  Anything unclear goes to `_understand()`. An endpoint it names must exist in the spec AND have come up
+  in the conversation before a form opens; otherwise Chat asks. If that call fails, phrase matching
+  still routes the turn.
+- **Values from Chat are quoted, not trusted.** The model proposes field values, and `check_values()`
+  keeps only those that appear in the user's own messages. Required fields with no value start blank
+  (`null` for non-strings, because 0, false and [] are real values) and blanks stop preparation.
+  Credential fields are never offered to the model.
+- **Remembered IDs stay local.** The last 50 successful calls, 50 items each: ID, type, name and source
+  call only. They are offered where the type fits. One is filled in only when the user points at it ("this folder", "the
+  dec testing folder") and exactly one item fits (`session_memory.referred_items`); the form says so, and Chat
+  text never carries the ID. After a successful call, `finish_task()` retires the values said before it.
+  "Ask AI about this result" is the only way a successful response reaches the model. Without it the model
+  gets one line (`session_memory.result_note`): type and count, plus a name only if the user already typed it.
+  That button also sends the masked request and the endpoint's docs, so the model can
+  compare them and add a line marked as a guess. Give it evidence, never hard-coded causes: a check for one
+  known problem was added and removed the same day.
 - **Context budgets follow the ACTIVE backend, and retrieval is what makes them scale.**
   `provider.CONTEXT_PROFILES` holds one row per backend; `agent._apply_context_profile()` re-reads it
   inside `_bind_llm()`, so a downgrade TIGHTENS the budgets instead of handing an 8k model a prompt
@@ -190,6 +235,24 @@ at startup: if DeepSeek fails later in a session, that turn errors rather than f
   **Its blind spot:** it validates answers *against the spec*, so it is useless when the spec itself
   is the fabrication — a scraped `POST /scheduled_events` gets certified as real. Output-side
   grounding assumes the spec is ground truth; that assumption is what the evidence gate protects.
+- **What reaches the chat model.** `ui_service.PRIVACY_DETAILS` is the full, user-facing list; the sidebar and
+  README summarise it. Change a prompt's inputs and you must change all three.
+  - Always: Chat messages (redacted best-effort) and answers, and the API docs needed for the question.
+  - A failed call made from Chat: the masked request and a redacted excerpt of the response. From the API Call
+    tab, only when the user asks for a diagnosis.
+  - A successful call: one line, `session_memory.result_note()`. The response only through "Ask AI about this
+    result", which also sends the masked request.
+  - Never: saved credentials, uploaded file contents, the remembered-ID list. Endpoint search is always local.
+  - The terminal's tool-agent sees at most 500 characters of a failure and only the status of a success.
+  - Two layers keep credentials out. `PreparedCall.model_view()` hides secret-named fields, typed ones included;
+    `preview()` shows them and is for the page only. Then `redaction.scrub()` removes every credential held right
+    now, in raw, URL, JSON and Base64 form, inside `ask_model`, `ask_structured`, the extractor and the
+    tool-agent's prompt. A new model call must go through one of those.
+- **Hard-code standards, not vendors.** Fine in code: HTTP methods, media types, OpenAPI rules, ID and
+  credential naming conventions, limits, and phrase lists that route plain commands. Not fine: a vendor's
+  vocabulary, one API's endpoints in examples, or the answer to one known problem. Take those from the loaded
+  spec (`sample_call()`, notes, field descriptions) or give the model evidence. A rule earned from one API must
+  be checked on unrelated ones before it stays.
 - **Secrets never reach the model.** Requests carry the literal placeholder `{{TOKEN}}`; the real
   value is substituted only inside `_do_http_call`, at send time. In the REPL, tokens live in the
   module-level `SECRETS` dict (host -> token), never in `messages`, and come from a hidden prompt
@@ -220,7 +283,7 @@ at startup: if DeepSeek fails later in a session, that turn errors rather than f
   on `$ref` NAMES along the current branch (`_deref` only breaks ref→ref chains within one call, so
   `User -> Organization -> User` would otherwise recurse forever). When either fires, `_tree_block`
   appends a `[!] TRUNCATED` marker phrased for the model to relay, and the spec-answering prompts
-  instruct it to (the two failed-call review prompts do not yet). `_fit_prompt` is the last line of
+  instruct it to (`SHORTENED_RULE`, in every prompt that carries spec text). `_fit_prompt` is the last line of
   defence before each `llm.invoke`: it measures the assembled prompt against `MODEL_PROMPT_CHARS`
   and, if over, cuts it, tells the model to say so, **and prints a warning itself** — never rely on
   the 7B to volunteer that its context was clipped. This is the whole project's rule applied to
@@ -251,14 +314,25 @@ at startup: if DeepSeek fails later in a session, that turn errors rather than f
     `_do_http_call`, which matches the percent-encoded placeholder too because `urlencode` mangles
     it on the way in.
   Also carried now, each because its absence turns a documented rejection into a mystery: request
-  media type (a JSON body sent to an `application/octet-stream` endpoint fails on content type, so
-  `run_grounded_call` refuses rather than firing), `deprecated`, param constraints (`min`/`max`/
-  `pattern` — what a 422 is made of), array `explode` (`?t=a,b` vs `?t=a&t=b`; other
-  `style`s are captured but not applied), `readOnly`
+  media type (`encode_body` sends JSON, form, multipart or a raw file to match; anything else is refused), `deprecated`, param constraints (`min`/`max`/
+  `pattern` — what a 422 is made of), array `explode` and `style` (`?t=a,b`, `?t=a&t=b`, space- or pipe-separated, and Swagger 2's `collectionFormat`; all applied by `encode_query`), `readOnly`
   (must NOT be sent), prose-only cross-parameter requirements such as "either `organization` or
   `user` is required", and **nested** required fields — `request_required()` is top-level by
   contract, so `_schema_tree` marks `required` per object, which is the only place `invitee.email`
   shows up.
+- **Box and Calendly are not "an API".** Both fixtures passed while other public specs crashed or could
+  not be called. Before calling a parser or form change done, run the fidelity audit on a few unrelated
+  specs too (Stripe, Twilio, Slack, GitHub, Jira, Trello and PagerDuty each differ). The rules that came out of it:
+  - `_normalise_schemas()` rewrites 3.1 nullables into 3.0's form once, at parse time.
+  - Schemes inside one `security` entry are needed TOGETHER; separate entries are alternatives.
+    `auth_requirements` keeps that, and `{{TOKEN2}}` onwards carry the extra credentials.
+  - A spec may document no login (GitHub) or an address with a blank (`{company}`). The user supplies
+    both in the sidebar; `CHOSEN_SCHEME` keeps their choice from being presented as documented.
+  - `page_token` is a paging marker, not a secret.
+- **Every wait has a limit.** Ollama gets 3 minutes per answer and 5 for document search
+  (`provider.OLLAMA_*_SECONDS`), DeepSeek 120 seconds of silence per try, and a terminal turn 25 steps.
+  Each limit gives the user a message. The index is built in batches because Ollama's embedding process
+  died on 1,300 endpoints in one request.
 - **One spec can mean several HOSTS.** OpenAPI lets an operation (or a path item) override
   `servers[]`, and dropping that builds a URL that looks right and 404s for a reason the request
   does not show. Box's top-level server is `api.box.com/2.0`, but 14 operations live elsewhere:
@@ -269,15 +343,18 @@ at startup: if DeepSeek fails later in a session, that turn errors rather than f
   with no default is NOT guessed: it is stored as `server_template` and the call is refused, because
   a plausible wrong host is worse than a stopped call. The fidelity audit now checks each override
   was CAPTURED (HIGH if dropped) rather than merely that the document has them.
-  **Known gap:** credentials are stored for the spec's main host only, so an authenticated call to one
-  of the other hosts is stopped for a missing credential, in both the UI and the REPL.
+  **Credentials belong to one host.** A call to another
+  host needs its own credential, or the user's explicit approval to use the main one there. Both the UI
+  and the REPL ask; neither shares one silently.
+- **A `#` in a path is part of the name, not of the URL.** Box separates operations with it
+  (`GET /shared_items#folders`). Matching uses the whole path; `url_path()` drops the fragment when
+  sending, because left in it would swallow the query string.
 - **Form text is not wire format.** Streamlit inputs hold strings, so a list default rendered with
   `str()` was sent as `fields=['id', 'type']`. `ui_service.param_input_text()` renders defaults the way
   they are sent (`id,type`, `false`), and `parse_param_input()` turns query-array text back into a list
   so `prepare_call` can apply `explode`. Only documented **defaults** are prefilled; samples
   (`example`) are placeholder hints, because a prefilled sample is sent as if the user chose it. JSON
-  body starters still contain sample values for required fields. **Known gap:** the REPL's `run_grounded_call` sends typed text
-  as is, so it cannot repeat a parameter for `explode: true`.
+  body starters follow the same rule: blanks, with samples as hints. The REPL shares both helpers.
 - **A prose fallback that fires everywhere will eventually match nothing-in-particular.**
   `_doc_scopes` only runs when `security[]` yields nothing — on Calendly that is every endpoint and
   the prose is real. On Box no operation declares `security` at all, so the fallback ran against all
@@ -300,8 +377,10 @@ at startup: if DeepSeek fails later in a session, that turn errors rather than f
   loose match on the word "scope". Same root cause: `description` was being dropped whenever
   `summary` existed, so per-endpoint constraints ("date range can be no greater than 1 week", "does
   not support keyset pagination") were invisible. They're kept as `notes`, shown in full for a
-  single endpoint (`param_detail=True`) and cut to 260 characters in UI discovery
-  (`include_notes=True`). They are not embedded in the RAG index.
+  single endpoint (`param_detail=True`) and cut to `notes_multi` for the
+  active model in UI discovery (`include_notes=True`), always saying so. Their first 200 characters are part of
+  what search embeds: that put the right endpoint in the top 4 for 19 of 23 test questions across Calendly, Box
+  and Stripe, against 17 before, and replaced a Calendly-only synonym list.
 - **Intent routing keeps decisions out of the weak model.** The 7B is unreliable at choosing tools
   and at grounding discipline, so Python decides per turn instead of trusting it. The REPL and
   `ui_service.answer_question()` share most routes:
@@ -323,9 +402,9 @@ at startup: if DeepSeek fails later in a session, that turn errors rather than f
     endpoint"). Degrades to keyword search if the embed model is missing.
   - **test/call** -> a real request built from the spec and the user's values, never the model's.
     The REPL uses `run_grounded_call` (prompts for each input, then asks `y/N`); the UI adds an
-    inline call builder with prepare, preview and confirm. In the REPL, a test ask with no endpoint
-    named or in focus goes to the tool-agent (`make_api_call`), which does **not** ask for
-    confirmation before sending.
+    inline call builder with prepare, preview and confirm. In the REPL, "test it" with nothing in focus
+    asks for an endpoint. If the tool-agent calls `make_api_call` itself, the tool pauses for a preview
+    and `y/N` before sending, and the model sees only the status of a successful call.
   - **UI only:** a multi-step ask ("create X, then Y") -> `workflow-brief`, which lists the documented
     operations without the LLM and refuses to claim an order; a question about a failed call ->
     `api-error-follow-up`, answered from the masked request, the response and the endpoint's schema.

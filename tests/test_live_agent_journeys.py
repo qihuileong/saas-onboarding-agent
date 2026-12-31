@@ -1,7 +1,8 @@
-"""Local-model end-to-end journeys.
+"""End-to-end journeys with real model answers.
 
-Unlike the fast regression scripts, this file intentionally invokes the installed Ollama embedding
-and chat models. It never makes an external API request and never needs a credential.
+Unlike the fast regression scripts, this file calls the configured chat model: DeepSeek when a key is
+set (a few paid calls), or the local model with `LLM_PROVIDER=ollama`. Embeddings are always local.
+Run it on both after changing prompts or routing. It never sends a request to the APIs it describes.
 """
 
 from __future__ import annotations
@@ -13,6 +14,8 @@ import time
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 import agent as A
+import provider
+import session_memory as M
 import ui_service as UI
 
 
@@ -41,6 +44,11 @@ def ask(spec, text, **context):
     return reply
 
 
+requested = provider.PROVIDER_STATUS["active"]
+A.verify_provider()
+print(provider.status_banner())
+check(provider.PROVIDER_STATUS["active"] == requested, "the run really uses the configured backend")
+
 print("=== 1. real parsing and semantic retrieval ===")
 spec = A.onboard(str(SPEC))
 check(len(spec.endpoints) == 61, "the pinned Calendly spec parses all 61 endpoints")
@@ -60,14 +68,14 @@ check(
 )
 
 
-print("\n=== 2. real local-model discovery ===")
+print("\n=== 2. real model discovery ===")
 booking = ask(spec, "Which endpoint books an invitee directly from my app?")
 check(
     booking.route == "discovery"
     and booking.focus is not None
     and booking.focus.method == "POST"
     and booking.focus.path == "/invitees",
-    "semantic retrieval plus the local model selects POST /invitees",
+    "semantic retrieval plus the model selects POST /invitees",
 )
 check(
     "POST /invitees" in booking.text
@@ -77,7 +85,7 @@ check(
 )
 
 
-print("\n=== 3. real local-model endpoint detail ===")
+print("\n=== 3. real model endpoint detail ===")
 detail = ask(
     spec,
     "What auth and required request fields does POST /one_off_event_types use?",
@@ -130,6 +138,41 @@ check(
     and "Endpoints 3-4" in next_page.text,
     "endpoint pagination advances deterministically across turns",
 )
+
+
+print("\n=== 5. a real conversation: context, intent and values ===")
+memory = M.new_conversation()
+
+
+def say(spec, text, focus):
+    reply = ask(spec, text, memory=memory, last_endpoint=focus)
+    M.remember_turn(memory, spec, text, reply.text, reply.focus)
+    return reply
+
+
+first = say(spec, "Which endpoint shows my own user details?", None)
+check(first.focus is not None and first.focus.path == "/users/me", "the first question finds /users/me")
+indirect = say(spec, "great, let's use that one now", first.focus)
+check(indirect.route == "call" and indirect.focus.path == "/users/me",
+      "an indirect request opens the endpoint from the conversation")
+new_topic = say(spec, "which endpoint cancels a scheduled event?", indirect.focus)
+check(new_topic.focus is not None and "cancellation" in new_topic.focus.path,
+      "a new question still starts a new search")
+
+box = A.onboard(str(SPEC.parent / "box-openapi3.json"))
+for folder in ("new test folder", "holiday photos"):
+    reply = ask(box, f"POST /folders — Create folder\ncreate a folder named {folder}",
+                memory=M.new_conversation())
+    body = UI.request_body_example(reply.focus, reply.values)
+    check(reply.route == "call" and body == {"name": folder, "parent": {"id": ""}},
+          f"the form gets the name '{folder}' and nothing invented")
+memory = M.new_conversation()
+create = M.resolve_endpoint(box, "POST /folders")
+M.remember_turn(memory, box, "I need a folder called Q3 Reports inside folder 4821",
+                "`POST /folders` creates a folder.", create)
+reply = ask(box, "yes, do it", memory=memory, last_endpoint=create)
+check(UI.request_body_example(create, reply.values) == {"name": "Q3 Reports", "parent": {"id": "4821"}},
+      "values from an earlier message are filled in")
 
 
 if failures:

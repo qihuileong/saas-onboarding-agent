@@ -10,6 +10,8 @@ Resolution is deliberately split in two:
 
   * `chat_model()` decides from CONFIG ONLY (env vars, key presence). No network. Safe at
     import time, so the network-free test suites stay network-free.
+  * `downgrade()` is the one place that rules DeepSeek out. The startup probe uses it, and so does
+    `agent._with_failover()` when DeepSeek fails in the middle of a session.
   * `probe()` makes one real (tiny) call to prove the backend actually answers. Entry
     points call it; tests don't. It can downgrade a config-level "deepseek" to ollama.
 
@@ -22,11 +24,15 @@ Env vars:
 from __future__ import annotations
 
 import os
+import time
 from datetime import datetime
 from pathlib import Path
 from typing import Any
 
 from dotenv import load_dotenv
+from langchain_core.callbacks import BaseCallbackHandler
+
+from redaction import redact_log_text
 
 # Load .env from the repo root regardless of the caller's working directory: Streamlit,
 # pytest and `uv run` all start from different places.
@@ -84,12 +90,69 @@ def _build_deepseek(temperature: float, model: str):
         temperature=temperature,
         api_key=_deepseek_key(),
         extra_body=_THINKING_OFF,
+        # `agent._with_failover()` retries once itself; stacked client retries would hide a dead
+        # backend for minutes before the fallback could announce itself.
+        timeout=120,
+        max_retries=0,
     )
+
+
+# Ollama has no time limit of its own, so a frozen model would leave a chat waiting forever.
+OLLAMA_ANSWER_SECONDS = 180
+OLLAMA_SEARCH_SECONDS = 300      # indexing a large spec is one long request
+
+
+class LocalModelTimeout(Exception):
+    """The local model took too long. The message is written for the user."""
+
+
+def _minutes(seconds: float) -> str:
+    return f"{seconds / 60:g} minute{'' if seconds == 60 else 's'}"
+
+
+class _AnswerDeadline(BaseCallbackHandler):
+    """Limits the WHOLE answer. The HTTP timeout only limits silence, so a model that keeps producing
+    text without finishing would never reach it."""
+    raise_error = True
+
+    def __init__(self) -> None:
+        self._started: dict[Any, float] = {}
+
+    def on_chat_model_start(self, serialized, messages, *, run_id, **kwargs) -> None:
+        self._started[run_id] = time.monotonic()
+
+    def on_llm_new_token(self, token, *, run_id, **kwargs) -> None:
+        if time.monotonic() - self._started.get(run_id, time.monotonic()) > OLLAMA_ANSWER_SECONDS:
+            raise answer_timeout()
+
+    def on_llm_end(self, response, *, run_id, **kwargs) -> None:
+        self._started.pop(run_id, None)
+
+    def on_llm_error(self, error, *, run_id, **kwargs) -> None:
+        self._started.pop(run_id, None)
+
+
+def answer_timeout() -> LocalModelTimeout:
+    return LocalModelTimeout(
+        f"The local Ollama model didn't finish within {_minutes(OLLAMA_ANSWER_SECONDS)}, so I stopped "
+        "waiting. Try again, or restart Ollama if this keeps happening.")
+
+
+def search_timeout() -> LocalModelTimeout:
+    return LocalModelTimeout(
+        f"Ollama's document search didn't finish within {_minutes(OLLAMA_SEARCH_SECONDS)}, so I stopped "
+        "waiting and matched by keyword instead. Load the API again to retry it.")
+
+
+def is_timeout(exc: BaseException) -> bool:
+    names = {cls.__name__ for cls in type(exc).__mro__}
+    return isinstance(exc, TimeoutError) or bool(names & {"TimeoutException", "Timeout"})
 
 
 def _build_ollama(temperature: float, model: str, num_ctx: int):
     from langchain_ollama import ChatOllama
-    return ChatOllama(model=model, temperature=temperature, num_ctx=num_ctx)
+    return ChatOllama(model=model, temperature=temperature, num_ctx=num_ctx,
+                      client_kwargs={"timeout": OLLAMA_ANSWER_SECONDS}, callbacks=[_AnswerDeadline()])
 
 
 def _record(active: str, model: str, *, fell_back: bool, reason: str) -> None:
@@ -132,6 +195,49 @@ def chat_model(temperature: float = 0, num_ctx: int = 8192, model: str | None = 
     return _build_deepseek(temperature, name)
 
 
+class BackendSwitched(Exception):
+    """DeepSeek failed and the process moved to Ollama. Whoever built the prompt must build it again,
+    because it was sized for the larger model. `str(exc)` is the notice to show the user."""
+
+
+_TRANSIENT_NAMES = {
+    "APIConnectionError", "APITimeoutError", "ConnectError", "TransportError", "TimeoutException",
+    "ConnectionError", "Timeout",
+}
+
+
+def failure_kind(exc: BaseException) -> str:
+    """"transient" (worth one retry), "unavailable" (switch now), or "request" (our own fault:
+    another model would hide the bug, so it is raised)."""
+    status = getattr(exc, "status_code", None)
+    if status is None:
+        status = getattr(getattr(exc, "response", None), "status_code", None)
+    if isinstance(status, int):
+        if status in (408, 409, 429) or status >= 500:
+            return "transient"
+        return "unavailable" if status in (401, 402, 403, 404) else "request"
+    names = {cls.__name__ for cls in type(exc).__mro__}
+    if isinstance(exc, (ConnectionError, TimeoutError)) or names & _TRANSIENT_NAMES:
+        return "transient"
+    return "request"
+
+
+def downgrade(exc: BaseException, note: str = "") -> str:
+    """Rule DeepSeek out for the life of this process and return the notice to show."""
+    global _DEEPSEEK_DISABLED
+    detail = redact_log_text(f"{type(exc).__name__}: {exc}")
+    if len(detail) > 300:
+        detail = detail[:300] + "..."
+    # Sticky, so a later chat_model() call cannot quietly resurrect the dead backend.
+    _DEEPSEEK_DISABLED = (
+        f"DeepSeek did not respond, so the local Ollama model is being used instead. "
+        f"Answers come from a 7B local model, not DeepSeek. Restart the app to try DeepSeek "
+        f"again. Cause -> {detail}{note}"
+    )
+    _record("ollama", ollama_model_name(), fell_back=True, reason=_DEEPSEEK_DISABLED)
+    return _DEEPSEEK_DISABLED
+
+
 def probe(timeout_note: str = "") -> dict[str, Any]:
     """Prove the active backend actually answers. May downgrade deepseek -> ollama.
 
@@ -148,25 +254,22 @@ def probe(timeout_note: str = "") -> dict[str, Any]:
         PROVIDER_STATUS["probed"] = True
         return PROVIDER_STATUS
 
-    try:
+    def ask() -> None:
         _build_deepseek(0, PROVIDER_STATUS["model"]).invoke(
             "Reply with the single character: k", config={"max_tokens": 1}
         )
-        PROVIDER_STATUS["probed"] = True
-        return PROVIDER_STATUS
+
+    try:
+        try:
+            ask()
+        except Exception as exc:  # noqa: BLE001
+            if failure_kind(exc) != "transient":
+                raise
+            ask()
     except Exception as exc:  # noqa: BLE001 - any failure means "not usable", and we say which
-        global _DEEPSEEK_DISABLED
-        detail = f"{type(exc).__name__}: {exc}"
-        if len(detail) > 300:
-            detail = detail[:300] + "..."
-        # Sticky, so a later chat_model() call cannot quietly resurrect the dead backend.
-        _DEEPSEEK_DISABLED = (
-            f"DeepSeek did not respond, so the local Ollama model is being used instead. "
-            f"Answers come from a 7B local model, not DeepSeek. Cause -> {detail}{timeout_note}"
-        )
-        _record("ollama", ollama_model_name(), fell_back=True, reason=_DEEPSEEK_DISABLED)
-        PROVIDER_STATUS["probed"] = True
-        return PROVIDER_STATUS
+        downgrade(exc, timeout_note)
+    PROVIDER_STATUS["probed"] = True
+    return PROVIDER_STATUS
 
 
 def status_line() -> str:
@@ -211,6 +314,11 @@ CONTEXT_PROFILES: dict[str, dict[str, int]] = {
         "chunk": 28_000,           # scrape-path extraction chunk (~7k tokens)
         "chunk_overlap": 4_000,
         "search_k": 8,             # UI discovery candidates
+        "notes_multi": 2_000,      # operation notes per candidate in a multi-endpoint listing
+        "notes_single": 6_000,     # operation notes when one endpoint is in focus
+        "history_chars": 24_000,   # earlier conversation, summary included
+        "summary_chars": 4_000,    # the running summary of older messages
+        "result_chars": 60_000,    # an API result the user chose to send
     },
     "ollama": {
         "prompt_chars": 18_000,
@@ -219,6 +327,11 @@ CONTEXT_PROFILES: dict[str, dict[str, int]] = {
         "chunk": 7_000,
         "chunk_overlap": 1_500,
         "search_k": 4,             # measured: more candidates made the 7B ignore operation notes
+        "notes_multi": 260,
+        "notes_single": 400,
+        "history_chars": 4_000,
+        "summary_chars": 1_000,
+        "result_chars": 8_000,
     },
 }
 
@@ -234,4 +347,4 @@ def embeddings():
     """Embeddings stay local: DeepSeek has no embedding endpoint. This is deliberate, not
     a leftover — retrieval is local, reasoning is remote."""
     from langchain_ollama import OllamaEmbeddings
-    return OllamaEmbeddings(model=EMBED_MODEL)
+    return OllamaEmbeddings(model=EMBED_MODEL, client_kwargs={"timeout": OLLAMA_SEARCH_SECONDS})
