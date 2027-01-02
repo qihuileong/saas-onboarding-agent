@@ -203,6 +203,24 @@ if provider.context_profile()["search_phrases"]:        # the local model search
     print("\n".join(missed))
     check(len(missed) <= 1, f"{sum(map(len, EVERYDAY.values())) - len(missed)} of 14 found in the top 8 (13 needed)")
 
+print("\n=== 6b. numbers in the unit the docs ask for, from any kind of API ===")
+import json, tempfile
+UNITS = [("amount", "integer", "In the smallest currency unit, so 100 means 1.00 dollar.", "charge 90 usd", 9000),
+         ("price", "string", "Decimal text with two digits, such as 10.00.", "the price is 90 dollars", "90.00"),
+         ("timeout", "integer", "How long to wait, in milliseconds.", "wait 5 seconds", 5000),
+         ("max_size", "integer", "Largest file accepted, in kilobytes of 1000 bytes.", "files up to 2 MB", 2000),
+         ("count", "integer", "How many copies to print.", "print 3 copies", None),
+         ("age", "integer", "Age in years.", "the age is 40", None)]
+if provider.context_profile()["plan_calls"]:
+    path = Path(tempfile.mkdtemp()) / "units.json"
+    path.write_text(json.dumps({"openapi": "3.0.3", "info": {"title": "u", "version": "1"}, "servers": [{"url": "https://a.example.com"}],
+        "paths": {f"/{n}": {"post": {"responses": {"200": {"description": "ok"}}, "requestBody": {"content": {"application/json": {"schema": {
+            "type": "object", "required": [n], "properties": {n: {"type": kind, "description": note}}}}}}}} for n, kind, note, _, _ in UNITS}}), encoding="utf-8")
+    units = A.onboard(str(path))
+    for name, _, _, words, wanted in UNITS:
+        value = (UI.answer_question(units, f"call POST /{name}: {words}").values or [{}])[0]
+        check(value.get("suggest") == wanted, f"'{words}' for {name}: suggests {value.get('suggest')}")
+
 print("\n=== 7. not finding something isn't proof that it doesn't exist ===")
 import re
 OVERCLAIM = re.compile(r"(?i)(?:\b(?:api|spec|documentation|docs)\b[^.\n]{0,40}(?:does not|doesn't|do not|don't) "

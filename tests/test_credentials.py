@@ -123,7 +123,7 @@ A.embedder = type("NoSearch", (), {"embed_documents": _no_search, "embed_query":
 at = AppTest.from_file(str(ROOT / "streamlit_app.py"), default_timeout=60).run()
 pick = lambda group, label: next(e for e in group if e.label == label)
 pick(at.text_input, "Docs URL or local spec path").input(str(ROOT / "tests/fixtures/box-openapi3.json"))
-pick(at.button, "Onboard API").click()
+pick(at.button, "Load API").click()
 at.run()
 pick(at.text_input, "OAuth 2.0 access token").input(SAVED).run()
 A.llm = model

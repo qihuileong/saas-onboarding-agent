@@ -38,7 +38,7 @@ prompts, script = [], {}
 
 def fake_structured(schema, prompt):
     prompts.append(prompt)
-    answer = script.get(schema.__name__)
+    answer = script.get(schema.__name__) or (script.get("CallValues") if schema.__name__ == "CallPlan" else None)
     if answer is None:
         raise RuntimeError("no scripted answer")
     return schema(**answer)

@@ -48,7 +48,10 @@ def remember_endpoint(memory: dict, endpoint: A.Endpoint | None) -> None:
 def remember_turn(memory: dict, spec: A.ApiSpec, user_text: str, answer: str,
                   focus: A.Endpoint | None) -> None:
     """Record a completed turn, including every real endpoint the answer named."""
+    before = len(memory["turns"])
     remember_message(memory, "user", user_text)
+    if focus and len(memory["turns"]) > before:
+        memory["turns"][-1]["about"] = f"{focus.method} {focus.path}"
     remember_message(memory, "assistant", answer)
     for method, raw in reversed(A._MENTION_RE.findall(answer)[:MAX_ENDPOINTS]):
         remember_endpoint(memory, resolve_endpoint(spec, f"{method} {raw}"))
@@ -170,17 +173,33 @@ def with_history(prompt: str, memory: dict | None, focus: A.Endpoint | None) -> 
     return f"{block}\n\n---\n\n{prompt}" if block else prompt
 
 
+def open_turns(memory: dict | None, limit: int = 10) -> list[dict]:
+    """The user's messages that no successful call has dealt with yet."""
+    turns = (memory or {}).get("turns") or []
+    return [t for t in turns if t["role"] == "user" and not t.get("done")][-limit:]
+
+
 def user_messages(memory: dict | None, limit: int = 10) -> list[str]:
     """What the user has asked for since their last successful call."""
-    turns = (memory or {}).get("turns") or []
-    return [t["content"] for t in turns if t["role"] == "user" and not t.get("done")][-limit:]
+    return [t["content"] for t in open_turns(memory, limit)]
 
 
-def finish_task(memory: dict) -> None:
-    """After a successful call, what was said before it has been acted on. Its values must not leak into
-    the next request: the name of a new folder became the name of the next uploaded file."""
+def mark_sent(memory: dict) -> None:
+    """A request went out. What was said before it is already in that request, as the user approved it."""
     for turn in memory["turns"]:
-        turn["done"] = True
+        turn["sent"] = True
+
+
+def finish_task(memory: dict, endpoint: A.Endpoint | None = None) -> None:
+    """After a successful call, what was said before it has been acted on. Its values must not leak into
+    the next request: the name of a new folder became the name of the next uploaded file.
+
+    With `endpoint`, only messages about that endpoint are finished. Looking something up is a step within a
+    task: listing customers to find an ID must not erase the payment the user was preparing."""
+    name = f"{endpoint.method} {endpoint.path}" if endpoint else ""
+    for turn in memory["turns"]:
+        if not name or turn.get("about") == name:
+            turn["done"] = True
 
 
 # --- remembered items ---------------------------------------------------------------------------
@@ -343,7 +362,9 @@ def matching_items(calls: list[dict], endpoint: A.Endpoint, field: dict[str, Any
     # there: GitHub's `{repo}` takes a name, not the numeric ID it returns.
     bare = base == leaf and field["location"] == "path" and leaf.lower() not in _ID_KEYS
     # A URI-typed field (Calendly's `user`) names its type outright.
-    is_id = leaf.lower() in _ID_KEYS or base != leaf or field.get("format") in ("uri", "url")
+    # Stripe's body field is just `customer`; only its description says it takes an ID.
+    is_id = (leaf.lower() in _ID_KEYS or base != leaf or field.get("format") in ("uri", "url")
+             or takes_an_id(field))
     if not is_id and not bare:
         return []
     described: set[str] = set()
@@ -374,18 +395,38 @@ def matching_items(calls: list[dict], endpoint: A.Endpoint, field: dict[str, Any
     return out
 
 
+def takes_an_id(field: dict[str, Any]) -> bool:
+    return bool(re.match(r"(?i)(?:the |an? )?(?:unique )?(?:id|identifier) (?:of|for)\b", field.get("desc") or ""))
+
+
+def _kind_of(field: dict[str, Any]) -> str:
+    leaf = field["name"].split(".")[-1]
+    return _singular(_ID_PREFIX.sub("", _ID_SUFFIX.sub("", leaf)))
+
+
+def mentions_existing(field: dict[str, Any], messages: list[str]) -> bool:
+    """Whether the user spoke of an existing thing of this field's type: "the customer we created". Only for
+    fields that take an ID, and only when the type is named, so "it" never fills in an optional field."""
+    kind = _kind_of(field).replace("_", r"[\s_-]?")
+    takes_id = takes_an_id(field) or bool(_ID_SUFFIX.search(field["name"]) or _ID_PREFIX.search(field["name"]))
+    return bool(kind) and takes_id and "." not in field["name"] and bool(re.search(
+        rf"(?i)\b{_POINTER}\s+{kind}\b|\bthe\s+(?:\w+\s+)?{kind}\s+(?:we|i|you|that|from|just|created)\b",
+        "\n".join(messages)))
+
+
 _POINTER = r"(?:this|that|the\s+(?:new|same|last|latest|created))(?:\s+(?:new|same|last|created))?"
 
 
 def referred_items(calls: list[dict], endpoint: A.Endpoint, fields: list[dict[str, Any]],
                    messages: list[str]) -> list[dict[str, Any]]:
-    """Required ID fields the user pointed at without giving the ID: by name ("the dec testing folder"),
+    """ID fields the user pointed at without giving the ID: by name ("the dec testing folder"),
     or as "this folder" / "into it" for the one object the last call returned. Runs on this computer; an
     unclear reference fills nothing."""
     said = "\n".join(messages)
     out = []
     for field in fields:
-        if not field["required"]:
+        existing = mentions_existing(field, messages)
+        if not field["required"] and not existing:
             continue
         items = matching_items(calls, endpoint, field)
         named = [i for i in items if len(i["name"]) >= 3
@@ -402,6 +443,11 @@ def referred_items(calls: list[dict], endpoint: A.Endpoint, fields: list[dict[st
                 if re.search(rf"\b{_POINTER}\s+(?:{kinds})\b|\b(?:in|into|to|inside|from|under)\s+"
                              r"(?:it|there)\b", said, re.I):
                     found = [item]
+            if not found and existing:
+                # Not the newest call's, but the only one of its type that a call was about.
+                mains = {c.get("main") for c in calls}
+                only = {i["id"]: i for i in items if i["id"] in mains}
+                found = list(only.values()) if len(only) == 1 else []
         if len({i["value"] for i in found}) == 1:
             out.append({"field": field, "item": found[0], "by_name": by_name})
     return out

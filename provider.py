@@ -315,6 +315,7 @@ CONTEXT_PROFILES: dict[str, dict[str, int]] = {
         "chunk_overlap": 4_000,
         "search_k": 8,             # UI discovery candidates
         "optional_fields": 60,     # names of optional body fields per candidate
+        "plan_calls": 1,           # read the field docs for units and for what a task needs
         "search_phrases": 3,       # the question reworded in API terms before searching
         "notes_multi": 2_000,      # operation notes per candidate in a multi-endpoint listing
         "notes_single": 6_000,     # operation notes when one endpoint is in focus
@@ -329,6 +330,7 @@ CONTEXT_PROFILES: dict[str, dict[str, int]] = {
         "chunk": 7_000,
         "chunk_overlap": 1_500,
         "optional_fields": 0,      # keeps its small prompt for the operation notes
+        "plan_calls": 0,           # the 7B only copies values
         "search_phrases": 0,       # would add seconds per question, and the 7B knows few APIs' terms
         "search_k": 4,             # measured: more candidates made the 7B ignore operation notes
         "notes_multi": 260,

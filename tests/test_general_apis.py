@@ -266,6 +266,103 @@ check(sent[-1].url == "https://acme.example.com/pages" and sent[-1].headers["X-V
       "address, required header and both keys are asked for and sent")
 check(not any("X-Trace" in p for p in asked), "optional headers aren't asked for")
 
+print("=== 7b. What a task needs when the spec marks nothing as required ===")
+pay, ep = load("pay", {"/v1/customers": {"get": {"responses": OK}, "post": {"responses": OK}}, "/v1/charges": {"post": {
+    "description": "This method is deprecated. Use payments.", "summary": "Create a charge", "responses": OK,
+    "requestBody": {"content": {"application/x-www-form-urlencoded": {"schema": {"type": "object", "properties": {
+        "amount": {"type": "integer", "description": "A whole number in the smallest currency unit, 100 cents for $1."},
+        "count": {"type": "integer", "description": "How many."}, "currency": {"type": "string"},
+        "price": {"type": "string", "description": "Decimal text such as 10.00."},
+        "wait": {"type": "integer", "description": "How long to wait, in seconds."}, "token_ref": {"type": "string"},
+        "customer": {"type": "string", "description": "The ID of an existing customer."},
+        "options": {"type": "object", "properties": {"when": {"type": "string"}}}}}}}}}}})
+charge, people = ep("POST /v1/charges"), ep("POST /v1/customers")
+was, real_ask = provider.PROVIDER_STATUS["active"], A.ask_structured
+provider.PROVIDER_STATUS["active"] = "deepseek"
+plan = {}
+A.ask_structured = lambda schema, prompt: plan.update(prompt=prompt) or schema(**plan["answer"])
+
+
+def ask_call(text, values=(), needs=(), remembered=None):
+    plan["answer"] = {"values": [dict(zip(("field", "value", "send"), v)) for v in values],
+                      "needs": [{"field": f, "why": "Because."} for f in needs]}
+    reply = UI.answer_question(pay, text, last_endpoint=charge, remembered=remembered)
+    return reply, UI.request_body_example(charge, reply.values, reply.needs)
+
+
+WORDS = "call POST /v1/charges, 90 usd, for the customer we created previously"
+reply, body = ask_call(WORDS, [("amount", "90", "9000"), ("currency", "usd", "")], ["options.when", "made_up", "amount"])
+check(body == {"amount": None, "currency": "usd", "customer": "", "options": {"when": ""}},
+      "an amount the docs may want differently stays blank, and only real missing fields are added")
+check("you said 90" in reply.text and "9000" in reply.text and "smallest currency unit" in reply.text
+      and "smallest currency unit" in plan["prompt"], "both numbers are offered next to what the docs say")
+reply, body = ask_call(WORDS, [("amount", "90", "")])
+check(body["amount"] == 90 and "smallest currency unit" in reply.text, "if the model misses it, the docs are still shown")
+check("I don't have its ID" in reply.text and "GET /v1/customers" in reply.text, "a customer it doesn't know is asked for")
+check("being retired" in reply.text, "a retired endpoint says so")
+for name, said, send, wanted in (("price", "90", "90.00", "90.00"), ("wait", "5", "300", 300), ("amount", "$19.99", "1999", 1999)):
+    reply, body = ask_call(f"call POST /v1/charges with {said}", [(name, said, send)])
+    check(reply.values[0]["suggest"] == wanted and body[name] is None, f"any unit or format works the same way: {name}")
+check(reply.values[0]["typed"] is None, "a decimal that can't go in a whole-number field can't be kept")
+for send in ("abc", "1; DROP", "90"):
+    check(ask_call(WORDS, [("amount", "90", send)])[1]["amount"] == 90, f"a useless suggestion is ignored: {send}")
+check("amount" not in ask_call("call POST /v1/charges", [("amount", "50", "5000")])[1], "an amount the user never typed is dropped")
+known = []
+M.remember_success(known, people, "https://api.example.com/v1/customers", {"id": "cus_A", "object": "customer", "name": "Ann"})
+M.remember_success(known, charge, "https://api.example.com/v1/charges", {"id": "ch_1", "object": "charge"})
+reply, body = ask_call(WORDS, remembered=known)
+check(body.get("customer") == "cus_A" and "cus_A" not in reply.text, "the remembered customer is filled in, and its ID stays out of Chat")
+check("customer" not in ask_call("call POST /v1/charges for 90 usd", remembered=known)[1], "but not when nobody mentioned one")
+M.remember_success(known, people, "https://api.example.com/v1/customers", {"id": "cus_B", "object": "customer", "name": "Bo"})
+reply, body = ask_call(WORDS, remembered=known[1:] + known[:1])
+check(body["customer"] == "" and "more than one" in reply.text, "with two customers it asks instead of guessing")
+check(ask_call("call POST /v1/charges", needs=["amount"])[1] == {"amount": None}, "a bare call still shows what it needs")
+
+# another attempt after a request that went out
+prepared = UI.prepare_call(charge, "https://api.example.com", body={"amount": 9000, "currency": "usd", "customer": "cus_Z", "token_ref": "t1", "options": {"when": "now"}}, auth_required=False)
+LAST = {"endpoint": "POST /v1/charges", "status_code": 404, "available_to_chat": True, "response": "no such source", "values": UI.sent_values(prepared)}
+check({v["name"] for v in LAST["values"]} == {"amount", "currency", "customer", "token_ref", "options.when"}, "what was sent is kept field by field")
+pay2, ep2 = load("pay2", {"/v2/payments": {"post": {"responses": OK, "requestBody": {"content": {"application/json": {"schema": {
+    "type": "object", "properties": {"amount": {"type": "integer"}, "currency": {"type": "string"}, "customer": {"type": "string"},
+    "method_ref": {"type": "string"}, "count": {"type": "integer"}}}}}}}}})
+payment = ep2("POST /v2/payments")
+
+
+def retry(text, last=LAST, memory=None, **answer):
+    plan["answer"] = {"values": [], "needs": [], **answer}
+    reply = UI.answer_question(pay2, text, last_endpoint=payment, last_api_exchange=last, memory=memory)
+    return reply, UI.request_body_example(payment, reply.values, reply.needs)
+
+
+switch = {"continues_last": True, "renamed": [{"last": "token_ref", "now": "method_ref"}, {"last": "amount", "now": "count"}, {"last": "made_up", "now": "count"}]}
+reply, body = retry("call POST /v2/payments", **switch)
+check(body == {"amount": 9000, "currency": "usd", "customer": "cus_Z", "method_ref": "t1"}, "another endpoint starts from the values already sent")
+check("was `token_ref`" in reply.text and "cus_Z" not in reply.text and "9000" not in reply.text, "Chat names the fields, never the values")
+check("token_ref" in plan["prompt"] and "cus_Z" not in plan["prompt"], "and the model sees only the names")
+memory = M.new_conversation()
+M.remember_turn(memory, pay2, "the amount is 90 usd", "ok", None)
+M.mark_sent(memory)
+old = [{"field": "amount", "value": "90", "send": "9000"}]
+check(retry("call POST /v2/payments", memory=memory, values=old, **switch)[1]["amount"] == 9000, "the old 90 doesn't replace the 9000 that was sent")
+check(retry("call POST /v2/payments but with 50", memory=memory, values=[{"field": "amount", "value": "50"}], **switch)[1]["amount"] == 50, "a new number does")
+check(retry("call POST /v2/payments", continues_last=False)[1] == {}, "an unrelated call starts empty")
+check(retry("call POST /v2/payments", last=dict(LAST, available_to_chat=False), **switch)[1] == {}, "a request made outside Chat isn't used")
+check(retry("call POST /v2/payments", renamed=[{"last": "currency", "now": "count"}], continues_last=True)[1].get("count") is None, "text never lands in a number field")
+memory = M.new_conversation()
+M.remember_turn(memory, pay, "the amount is 90 usd", "ok", charge)
+M.remember_turn(memory, pay, "call GET /v1/customers", "ok", pay.endpoints[0])
+M.finish_task(memory, pay.endpoints[0])
+check(M.user_messages(memory) == ["the amount is 90 usd"], "looking something up doesn't erase the task")
+M.finish_task(memory)
+check(M.user_messages(memory) == [], "completing it does")
+check(UI.endpoint_to_use("Use `POST /v2/payments`, not `POST /nope`.", charge, pay2) == payment
+      and UI.endpoint_to_use("No idea.", charge, pay) == charge, "a review's button only opens a real endpoint")
+A.ask_structured = lambda schema, prompt: (_ for _ in ()).throw(RuntimeError("down"))
+check(UI.answer_question(pay, WORDS, last_endpoint=charge).route == "call", "if the model fails, the form still opens")
+check(UI.drop_blanks({"a": "", "b": {"c": None, "d": 0}, "e": {"f": ""}, "g": ""}, ["a", "b.c", "b.d", "e.f", "x.y"]) == {"b": {"d": 0}, "g": ""},
+      "blank suggestions aren't sent; real values and other fields stay")
+provider.PROVIDER_STATUS["active"], A.ask_structured = was, real_ask
+
 print("=== 8. The browser ===")
 
 
@@ -284,7 +381,7 @@ A.embedder = type("NoSearch", (), {"embed_documents": _no_search, "embed_query":
 at = AppTest.from_file("streamlit_app.py", default_timeout=60).run()
 labelled(at.text_input, "Docs URL or local spec path").input(
     write("page", {"/me": {"get": {"responses": OK}}}, server="https://{company}.example.com"))
-labelled(at.button, "Onboard API").click()
+labelled(at.button, "Load API").click()
 at.run()
 labelled(at.text_input, "API address").input("acme.example.com").run()
 labelled(at.selectbox, "Login method").select("Bearer token").run()

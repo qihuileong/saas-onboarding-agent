@@ -185,7 +185,7 @@ def find(elements, label):
 
 def load(at, name="calendly.yaml"):
     find(at.text_input, "Docs URL or local spec path").input(str(FIXTURES / name))
-    find(at.button, "Onboard API").click()
+    find(at.button, "Load API").click()
     at.run()
 
 
@@ -254,7 +254,7 @@ check(len(answered) == 1 and "You chose not to wait" in said(at, "assistant")[-1
       and at.session_state["index_job"].state == "running", "not waiting gives a keyword answer and keeps preparing")
 first = at.session_state["index_job"]
 find(at.text_input, "Docs URL or local spec path").input(str(FIXTURES / "missing.yaml"))
-find(at.button, "Onboard API").click()
+find(at.button, "Load API").click()
 at.run()
 check(at.session_state["index_job"] is first and first.state == "running", "a failed load keeps the current API's search")
 say(at, QUESTION)

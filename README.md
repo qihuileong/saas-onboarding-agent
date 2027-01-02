@@ -91,7 +91,7 @@ To use DeepSeek, add `DEEPSEEK_API_KEY=...` to a `.env` file. Without a key, eve
 
 Prefer the terminal? Run `uv run python agent.py`.
 
-> **Privacy:** with DeepSeek on, your chat, the API docs and failed requests may be sent to DeepSeek. For a successful request it gets one line (such as "returned 12 files"); the full response and your request go only if you click **Ask AI about this result**. Saved credentials and file contents are never sent. The app's sidebar has the full list. Set `LLM_PROVIDER=ollama` to keep prompts on your machine.
+> **Privacy:** with DeepSeek on, your chat, the API docs and failed requests may be sent to DeepSeek. For a successful request it gets one line (such as "returned 12 files") and the names of the fields you filled in; the full response and your request go only if you click **Ask AI about this result**. Saved credentials and file contents are never sent. The app's sidebar has the full list. Set `LLM_PROVIDER=ollama` to keep prompts on your machine.
 
 ## Current limits
 

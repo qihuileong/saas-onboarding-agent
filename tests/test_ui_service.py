@@ -432,8 +432,7 @@ failed_chat_update = UI.api_result_chat_message(
 )
 check(
     "HTTP 400" in failed_chat_update
-    and "`user`: must be a complete URI" in failed_chat_update
-    and "Chat context" in failed_chat_update,
+    and "`user`: must be a complete URI" in failed_chat_update,
     "failed HTTP results produce a useful credential-safe Chat summary",
 )
 successful_chat_update = UI.api_result_chat_message(

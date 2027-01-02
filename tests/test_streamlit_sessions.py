@@ -41,7 +41,7 @@ def labels(elements):
 
 def onboard(at, name):
     labelled(at.text_input, "Docs URL or local spec path").input(str(FIXTURES / name))
-    labelled(at.button, "Onboard API").click()
+    labelled(at.button, "Load API").click()
     at.run()
 
 
@@ -64,8 +64,9 @@ def say(at, text):
 def send(at, result):
     UI.execute_call = lambda prepared, credential="": used.append(credential) or result
     click(at, "Prepare request")
-    labelled(at.checkbox, "I understand this sends a real request to the API.").check()
-    at.run()
+    for box in [c for c in at.checkbox if c.label.startswith("I understand")][:1]:     # none for a GET
+        box.check()
+        at.run()
     click(at, "Send real request")
 
 
@@ -79,9 +80,10 @@ used, prompts, script = [], [], {}
 
 def fake_structured(schema, prompt):
     prompts.append(prompt)
-    if schema.__name__ not in script:
+    name = "CallValues" if schema.__name__ == "CallPlan" and "CallPlan" not in script else schema.__name__
+    if name not in script:
         raise RuntimeError("no scripted answer")
-    return schema(**script[schema.__name__])
+    return schema(**script[name])
 
 
 A.ask_structured = fake_structured
@@ -165,7 +167,6 @@ click(up, "Prepare request")
 check(labelled(up.button, "Send real request").disabled and "not `api.box.com`" in shown(up),
       "the main credential isn't used for another host by itself")
 click(up, "Use my api.box.com credential for upload.box.com")
-labelled(up.checkbox, "I understand this sends a real request to the API.").check()
 up.run()
 check(not labelled(up.button, "Send real request").disabled
       and "will be sent to `upload.box.com`" in shown(up), "approving it is explicit and shown")
@@ -260,14 +261,14 @@ check("See what went wrong" not in labels(at.expander) and "How it works" in sho
 onboard(at, "missing.yaml")
 check("See what went wrong" in labels(at.expander) and not at.exception, "a failed load offers its details")
 at = app("auth_variants.yaml")
-check(fold(at, "**Credentials** · none saved").proto.expanded
+check(not fold(at, "**Credentials** · none saved").proto.expanded
       and not any(e.proto.expanded for e in at.expander if "endpoints" in e.label),
-      "a loaded API folds away, missing credentials stay open")
+      "a loaded API folds away, and nothing asks for a login yet")
 check([h.value for h in at.header] == ["SaaS API Onboarding Agent"] and "Loaded: **api.example.test**" in shown(at),
       "the page says what it is and which API is loaded")
 methods = labelled(at.selectbox, "Authentication method")
 check(sum(s.label == "Authentication method" for s in at.selectbox) == 1, "the login method is chosen in one place")
-check(labels(at.button).count("Onboard API") == 1, "the link box is drawn once")
+check(labels(at.button).count("Load API") == 1, "the link box is drawn once")
 secret_box = next(t for t in at.text_input if str(t.key).startswith("credential::"))
 saved_scheme = str(secret_box.key).rsplit("::", 1)[-1]
 secret_box.input("layout-secret")
@@ -296,6 +297,145 @@ check("Request · edit or send again" not in labels(at.expander) and "HTTP 200" 
 send(at, 'Status: 422\nBody: {"message": "no"}')
 check("Request · edit or send again" not in labels(at.expander) and "HTTP 422" in shown(at),
       "a failed request stays open to correct")
+
+
+print("\n=== from the first page to a working call ===")
+first = AppTest.from_file("streamlit_app.py", default_timeout=60).run()
+check(labels(first.button) == ["Load API"], "the first page is about any API, with one thing to do")
+loaded, real_onboard = [], A.onboard
+A.onboard = lambda source, progress=None: loaded.append(source) or real_onboard(str(FIXTURES / "calendly.yaml"), progress=progress)
+labelled(first.text_input, "Docs URL or local spec path").input("https://example.com/first.json")
+click(first, "Load API")
+first.run()
+check(not first.exception and len(loaded) == 1 and first.query_params["api"] == ["https://example.com/first.json"],
+      "a link loads once, and the page address remembers it")
+again = AppTest.from_file("streamlit_app.py", default_timeout=60)
+again.query_params["api"] = "https://example.com/spec.json"
+again.run()
+check(len(loaded) == 1 and "Load your last API again" in labels(again.button), "a refresh offers it, but loads nothing by itself")
+click(again, "Load your last API again")
+check(loaded[-1] == "https://example.com/spec.json" and not again.exception, "and one click brings it back")
+for bad in ("javascript:alert(1)", "file:///C:/secret.json", "https://user:pw@example.com/a.json", "https://example.com/a?token=x", "http://["):
+    odd = AppTest.from_file("streamlit_app.py", default_timeout=60)
+    odd.query_params["api"] = bad
+    odd.run()
+    check(not odd.exception and "Load your last API again" not in labels(odd.button), f"an unsafe address is ignored: {bad[:22]}")
+loaded.clear()
+private = app("calendly.yaml")
+labelled(private.text_input, "Docs URL or local spec path").input("https://example.com/a.json?token=secret1")
+click(private, "Load API")
+check(loaded and "api" not in private.query_params, "a link that may hold a token never goes in the page address")
+A.onboard = lambda source, progress=None: loaded.append(source) or (_ for _ in ()).throw(ValueError("nope"))
+loaded.clear()
+broken = AppTest.from_file("streamlit_app.py", default_timeout=60).run()
+broken.query_params["api"] = "https://example.com/gone.json"
+broken.run()
+click(broken, "Load your last API again")
+broken.run()
+check(len(loaded) == 1 and not broken.exception and "See what went wrong" in labels(broken.expander), "a failed load isn't retried by itself")
+A.onboard = real_onboard
+
+at = app("calendly.yaml")
+questions = UI.starter_questions(at.session_state["spec"])
+check(len(questions) == 3 and set(questions) <= set(labels(at.button)), "a loaded API suggests what to ask")
+real_answer = UI.answer_question
+me = next(e for e in at.session_state["spec"].endpoints if e.path == "/users/me")
+asked = []
+
+
+def scripted(spec, text, **kwargs):
+    asked.append(text)
+    if text.startswith("call "):
+        return real_answer(spec, text, **kwargs)
+    return UI.ChatReply(reply_text, me, 0, "discovery")
+
+
+UI.answer_question = scripted
+reply_text = "Use `GET /users/me`."
+click(at, questions[0])
+check(asked == [questions[0]] and not set(questions) & set(labels(at.button)), "a suggestion is asked once, then they go away")
+check("Fill in GET /users/me" in labels(at.button), "an answer offers to fill in its endpoint")
+at.run()
+check(len(asked) == 1, "redrawing doesn't ask again")
+click(at, "Fill in GET /users/me")
+check(asked[-1] == "call GET /users/me" and "API request · GET /users/me" in labels(at.expander)
+      and "Fill in GET /users/me" not in labels(at.button), "which opens the request")
+check(fold(at, "**Credentials** · none saved").proto.expanded, "now there is a request, the login is asked for")
+labelled(at.text_input, "Personal access token (PAT)").input("flow-secret")
+at.run()
+click(at, "Prepare request")
+check(not [c for c in at.checkbox if c.label.startswith("I understand")]
+      and not labelled(at.button, "Send real request").disabled, "a request that only reads needs no tick")
+UI.execute_call = lambda prepared, credential="": 'Status: 200\nBody: {"resource": {"uri": "u1", "name": "A"}}'
+click(at, "Send real request")
+check("What can I do next?" in labels(at.button) and "Request · edit or send again" in labels(at.expander), "a success offers a next step")
+click(at, "What can I do next?")
+check(asked[-1] == "Which endpoints can I use with users?", "about what the call returned")
+reply_text = "None of these fit."
+say(at, "send a fax")
+reply_text = "Nothing fits.\n\n[!] retrieval grounding: GET /users/me was not retrieved."
+check(not UI.recommends(reply_text, me, at.session_state["spec"]), "nor when only a warning names one")
+check(not any(l.startswith("Fill in") for l in labels(at.button)), "no button when the answer names no endpoint")
+UI.answer_question = real_answer
+
+at = app("calendly.yaml")
+labelled(at.button, "Try this endpoint").click()
+at.run()
+check(not at.exception and at.session_state["workspace_tab"] == "API Call"
+      and at.session_state["call_endpoint"] == at.session_state["explorer_endpoint"], "Explorer leads to the request form")
+labelled(at.selectbox, "Endpoint").select("POST /webhook_subscriptions")
+at.run()
+labelled(at.text_input, "Personal access token (PAT)").input("flow-secret")
+at.run()
+at.text_area[-1].input('{"url": "https://e.com", "events": ["invitee.created"], "organization": "o", "scope": "user"}')
+click(at, "Prepare request")
+check(labelled(at.button, "Send real request").disabled, "a request that changes something still needs the tick")
+
+print("\n=== a number the docs want in another unit ===")
+import tempfile
+folder = Path(tempfile.mkdtemp())
+(folder / "wait.json").write_text(json.dumps({"openapi": "3.0.3", "info": {"title": "w", "version": "1"},
+    "servers": [{"url": "https://a.example.com"}], "paths": {"/jobs": {"post": {"responses": {"200": {"description": "ok"}},
+        "parameters": [{"name": "delay", "in": "query", "schema": {"type": "integer"}, "description": "In seconds."}],
+        "requestBody": {"content": {"application/json": {"schema": {"type": "object", "properties": {
+            "timeout": {"type": "integer", "description": "How long to wait. In milliseconds."}}}}}}}}}}), encoding="utf-8")
+was_active, provider.PROVIDER_STATUS["active"] = provider.PROVIDER_STATUS["active"], "deepseek"
+
+
+def job(delay=False):
+    at = AppTest.from_file("streamlit_app.py", default_timeout=60).run()
+    provider.PROVIDER_STATUS["active"] = "deepseek"
+    onboard(at, str(folder / "wait.json"))
+    values = [{"field": "body.timeout", "value": "5", "send": "5000"}]
+    script["CallPlan"] = {"values": values + ([{"field": "query.delay", "value": "2", "send": "120"}] if delay else [])}
+    say(at, "call POST /jobs and wait 5 seconds" + (", delay 2 minutes" if delay else ""))
+    return at
+
+
+at = job()
+inline = lambda at: next(t for t in at.text_area if "chat_call" in str(t.key))
+check(not at.exception and {"Use 5000", "Keep 5"} <= set(labels(at.button)) and "In milliseconds." in shown(at)
+      and json.loads(inline(at).value) == {"timeout": None}, "the user gets both numbers, next to the docs")
+click(at, "Prepare request")
+check("Choose a value for `timeout` first" in shown(at) and "Send real request" not in labels(at.button), "nothing can be sent before choosing")
+click(at, "Use 5000")
+check(json.loads(inline(at).value) == {"timeout": 5000} and "Use 5000" not in labels(at.button), "choosing fills it in")
+click(at, "Prepare request")
+check("**Check the numbers.**" in shown(at) and "`timeout` is `5000`" in shown(at), "and it is shown once more before sending")
+at = job()
+click(at, "Keep 5")
+check(json.loads(inline(at).value) == {"timeout": 5}, "the user's own number can be kept")
+at = job()
+inline(at).input('{"timeout": 7}')
+click(at, "Prepare request")
+check("`timeout`" in shown(at) and "Send real request" in labels(at.button), "so can one typed in the form")
+at = job(delay=True)
+click(at, "Use 120")
+click(at, "Use 5000")
+check(not at.exception and any(t.value == "120" for t in at.text_input) and json.loads(inline(at).value) == {"timeout": 5000},
+      "it works for settings outside the body too")
+script.pop("CallPlan")
+provider.PROVIDER_STATUS["active"] = was_active
 
 print("\n" + (f"{failures} FAILURE(S)" if failures else "ALL PASS"))
 raise SystemExit(1 if failures else 0)
