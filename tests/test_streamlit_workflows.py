@@ -21,7 +21,16 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 from streamlit.testing.v1 import AppTest
 
+import agent as A
 import ui_service as UI
+
+
+# Loading an API prepares search in the background. Keep this suite away from a real Ollama.
+def _no_search(*_args):
+    raise ConnectionError("no search model in tests")
+
+
+A.embedder = type("NoSearch", (), {"embed_documents": _no_search, "embed_query": _no_search})()
 
 
 ROOT = Path(__file__).resolve().parent
@@ -82,7 +91,7 @@ def state_value(at: AppTest, key: str, default: Any = None) -> Any:
 def fresh_onboarded_app(spec_path: Path = SPEC) -> AppTest:
     at = AppTest.from_file("streamlit_app.py", default_timeout=30).run()
     text_input(at, "Docs URL or local spec path").input(str(spec_path.resolve()))
-    button(at, "Onboard API").click()
+    button(at, "Load API").click()
     at.run()
     return at
 
@@ -103,11 +112,12 @@ def prepare(at: AppTest) -> None:
 
 
 def confirm(at: AppTest) -> None:
-    widget_with_label(
-        at.checkbox,
-        "I understand this sends a real request to the API.",
-    ).check()
-    at.run()
+    """Tick the box. Requests that only read data have none."""
+    for box in at.checkbox:
+        if box.label == "I understand this sends a real request to the API.":
+            box.check()
+            at.run()
+            return
 
 
 def send(at: AppTest) -> None:
@@ -119,11 +129,11 @@ print("=== 1. empty and onboarded application ===")
 empty = AppTest.from_file("streamlit_app.py", default_timeout=30).run()
 assert_no_exceptions(empty, "the empty application renders without an exception")
 check(
-    any("Enter an API documentation URL" in info.value for info in empty.info),
+    any("Paste a link to an API's docs" in info.value for info in empty.info),
     "the empty state tells the user how to begin",
 )
 check(
-    button(empty, "Onboard API").disabled,
+    button(empty, "Load API").disabled,
     "onboarding is disabled until a source is entered",
 )
 
@@ -146,17 +156,14 @@ check(
     "Chat visibly warns against pasting credentials",
 )
 check(
-    any(
-        "call GET /users/me" in caption.value
-        for caption in onboarded.caption
-    ),
-    "Chat shows an exact phrase that triggers a populated inline request",
+    "call GET /users/me" in [b.label for b in onboarded.button],
+    "Chat offers an exact phrase that triggers a populated inline request",
 )
 original_source = onboarded.session_state["source"]
 text_input(onboarded, "Docs URL or local spec path").input(
     str((ROOT / "fixtures" / "missing-openapi.yaml").resolve())
 )
-button(onboarded, "Onboard API").click()
+button(onboarded, "Load API").click()
 onboarded.run()
 assert_no_exceptions(onboarded, "a failed replacement onboarding stays inside the application")
 check(
@@ -191,8 +198,9 @@ check(
     "the prepared preview contains a placeholder rather than the PAT",
 )
 check(
-    button(manual_success, "Send real request").disabled,
-    "sending remains disabled until explicit confirmation",
+    not button(manual_success, "Send real request").disabled
+    and manual_success.session_state["last_call_result"] is None,
+    "a prepared read waits for the send button, with nothing sent yet",
 )
 confirm(manual_success)
 check(
@@ -362,7 +370,7 @@ check(len(diagnosis_calls) == 1, "the agent runs only after the diagnosis action
 check(
     len(manual_failure.session_state["messages"])
     == messages_before_manual_failure + 1
-    and "Suggested correction" in manual_failure.session_state["messages"][-1]["content"],
+    and manual_failure.session_state["messages"][-1].get("fill_in"),
     "explicit diagnosis adds one correction message to Chat",
 )
 check(
@@ -641,12 +649,6 @@ check(
     and inline_auth.session_state["pending_call"] is None,
     "an inline public endpoint prepares without a credential or standalone state",
 )
-widget_in_namespace(
-    inline_auth.checkbox,
-    "I understand this sends a real request to the API.",
-    public_namespace,
-).check()
-inline_auth.run()
 check(
     not widget_in_namespace(
         inline_auth.button,

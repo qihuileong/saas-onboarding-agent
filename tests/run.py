@@ -33,6 +33,7 @@ COVERS = {
     "provider_fallback": ["provider.py"],
     "credentials": ["agent.py", "ui_service.py", "session_memory.py", "redaction.py", "streamlit_app.py"],
     "request_building": ["agent.py", "ui_service.py", "redaction.py"],
+    "endpoint_index": ["endpoint_index.py", "agent.py", "ui_service.py", "streamlit_app.py"],
     "general_apis": ["agent.py", "provider.py", "session_memory.py", "redaction.py"],
     "ui_service": ["agent.py", "ui_service.py"],
     "conversation": ["ui_service.py", "session_memory.py", "redaction.py", "provider.py"],

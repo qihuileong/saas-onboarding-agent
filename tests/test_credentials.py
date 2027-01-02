@@ -113,10 +113,17 @@ check(model.seen and not leaked("hunter2pass", "abc123def456", "zzz999yyy888"),
       "recognisable secrets in Chat are hidden from the question and the history")
 
 print("=== 4. the whole browser journey ===")
+# Loading an API prepares search in the background. Keep this suite away from a real Ollama.
+def _no_search(*_args):
+    raise ConnectionError("no search model in tests")
+
+
+A.embedder = type("NoSearch", (), {"embed_documents": _no_search, "embed_query": _no_search})()
+
 at = AppTest.from_file(str(ROOT / "streamlit_app.py"), default_timeout=60).run()
 pick = lambda group, label: next(e for e in group if e.label == label)
 pick(at.text_input, "Docs URL or local spec path").input(str(ROOT / "tests/fixtures/box-openapi3.json"))
-pick(at.button, "Onboard API").click()
+pick(at.button, "Load API").click()
 at.run()
 pick(at.text_input, "OAuth 2.0 access token").input(SAVED).run()
 A.llm = model

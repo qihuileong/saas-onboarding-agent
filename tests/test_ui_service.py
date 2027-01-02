@@ -67,6 +67,11 @@ workflow_candidates = [
         ("POST", "/invitees"),
     )
 ]
+def no_model(*_args):
+    raise RuntimeError("no AI model in this suite")
+
+
+A.ask_structured = no_model         # a question that searches would otherwise make a real DeepSeek call
 original_ensure_index = A.ensure_endpoint_index
 original_search_endpoints = A.search_endpoints
 original_live_answer = A.grounded_answer_text
@@ -427,8 +432,7 @@ failed_chat_update = UI.api_result_chat_message(
 )
 check(
     "HTTP 400" in failed_chat_update
-    and "`user`: must be a complete URI" in failed_chat_update
-    and "Chat context" in failed_chat_update,
+    and "`user`: must be a complete URI" in failed_chat_update,
     "failed HTTP results produce a useful credential-safe Chat summary",
 )
 successful_chat_update = UI.api_result_chat_message(

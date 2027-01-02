@@ -21,10 +21,11 @@ import agent as A
 import provider
 import session_memory as M
 from agent import param_input_text, parse_param_input  # noqa: F401 - used by the page
+from endpoint_index import IndexPending
 from redaction import (is_secret_name, mask_placeholders, redact_body_text, redact_chat_text, redact_json,
                        redact_log_text, redact_url)
 
-API_VERSION = 20
+API_VERSION = 26
 
 Progress = Callable[[int, str], None]
 Trace = Callable[[str, dict[str, Any]], None]
@@ -37,7 +38,8 @@ PRIVACY_DETAILS = """
 - The parts of the API docs it needs
 - **Failed requests made from Chat:** the request, with the credential hidden, and the error. From the \
 **API Call** tab, only if you ask for a diagnosis
-- **Successful requests:** one line with the type and number of items, plus names you already typed
+- **Successful requests:** one line with the type and number of items, plus names you already typed. For your \
+last request from Chat, also which fields you filled in, without the values
 
 **Only if you click Ask AI about this result**
 - That response and the request you sent, with credentials hidden. The answer then becomes part of the chat
@@ -73,6 +75,7 @@ class ChatReply:
     list_cursor: int
     route: str
     values: list[dict[str, Any]] = field(default_factory=list)   # user-given values for a call form
+    needs: list[dict[str, str]] = field(default_factory=list)     # fields the task still needs, and why
 
 
 @dataclass
@@ -87,6 +90,7 @@ class PreparedCall:
     content_type: str = ""
     files: dict[str, list[A.FilePart]] = field(default_factory=dict, repr=False)
     extra_auth: list[str] = field(default_factory=list)      # other schemes this call needs as well
+    inputs: dict[str, dict[str, Any]] = field(default_factory=dict, repr=False)     # path and query, as entered
 
     def preview(self) -> str:
         """What the user checks before sending. The saved credential is a placeholder; values they typed
@@ -246,17 +250,20 @@ def answer_question(
     remembered: list[dict] | None = None,
     progress: Progress | None = None,
     trace: Trace | None = None,
+    ensure_index: Callable[[A.ApiSpec], None] | None = None,
 ) -> ChatReply:
-    """Answer one UI chat turn. `remembered` holds earlier results' IDs; it never reaches the model.
-    `memory` is the conversation from `session_memory`; without it the
-    turn stands alone.
+    """Answer one UI chat turn. `ensure_index` is called only if the answer needs search. It may raise
+    `IndexPending`, which reaches the caller; any other error means matching by keyword. `remembered`
+    holds earlier results' IDs; it never reaches the model. `memory` is the conversation from
+    `session_memory`; without it the turn stands alone.
 
     If DeepSeek fails partway, the WHOLE turn runs again on Ollama. Answering sends nothing to the
     API, and every budget (candidates, schema trees, history) must shrink to fit the smaller model.
     """
     user_text = redact_chat_text(user_text)
     turn = dict(last_endpoint=last_endpoint, last_api_exchange=last_api_exchange,
-                list_cursor=list_cursor, memory=memory, remembered=remembered, trace=trace)
+                list_cursor=list_cursor, memory=memory, remembered=remembered, trace=trace,
+                ensure_index=ensure_index)
     try:
         reply = _answer_turn(spec, user_text, progress=progress, **turn)
     except provider.BackendSwitched as switched:
@@ -312,6 +319,48 @@ def _understand(text: str, spec: A.ApiSpec, memory: dict, focus: A.Endpoint | No
     return result
 
 
+class SearchPhrases(BaseModel):
+    """Search phrases for finding an endpoint in an API reference."""
+    phrases: list[str] = Field(description="1 to 3 short phrases, best first")
+
+
+def _search_phrases(task: str, spec: A.ApiSpec, trace: Trace | None) -> list[str]:
+    """The task in the API's own words: "take $20 from this customer" shares nothing with Stripe's "Create a
+    PaymentIntent". The model may use what it knows of the API, because the phrases only search the loaded
+    spec: a made-up name finds nothing. An empty list means searching with the user's words alone."""
+    limit = provider.context_profile().get("search_phrases", 0)
+    if not limit:
+        return []
+    prompt = (
+        "A user described a task in everyday words. Write 1 to 3 short phrases, as this API's reference "
+        "would title the endpoint that performs it: an action and the resource's own API name, such as "
+        "'Create a folder'. If the API may use different resources for the task, give one phrase for each. "
+        "The phrases are only used to search the API's documentation. Do not answer the user.\n\n"
+        f"API: {spec.base_url or 'unknown'}\nTask: {task}")
+    try:
+        result = A.ask_structured(SearchPhrases, prompt)
+    except provider.BackendSwitched:
+        raise
+    except Exception as exc:
+        _trace(trace, "search_phrases", status="fallback", error=str(exc))
+        return []
+    phrases = list(dict.fromkeys(p.strip()[:200] for p in result.phrases if p.strip()))[:limit]
+    _trace(trace, "search_phrases", input=prompt, output=phrases, status="ok")
+    return phrases
+
+
+def _search(spec: A.ApiSpec, queries: list[str], k: int) -> list[A.Endpoint]:
+    """The best `k` endpoints over all queries, taking each query's best first, so one poor phrase can't
+    push out what the others found."""
+    ranked = [A.search_endpoints(query, k=k) or A._find_endpoints(spec, query, limit=k) for query in queries]
+    found = {}
+    for place in range(k):
+        for results in ranked:
+            if place < len(results):
+                found.setdefault(_endpoint_name(results[place]), results[place])
+    return list(found.values())[:k]
+
+
 def _clarify(question: str, focus: A.Endpoint | None, cursor: int, trace: Trace | None) -> ChatReply:
     _trace(trace, "route", route="clarify", output=question)
     return ChatReply(question, focus, cursor, "clarify")
@@ -328,6 +377,7 @@ def _answer_turn(
     remembered: list[dict] | None,
     progress: Progress | None,
     trace: Trace | None,
+    ensure_index: Callable[[A.ApiSpec], None] | None,
 ) -> ChatReply:
     """One pass over the routes.
 
@@ -440,13 +490,16 @@ def _answer_turn(
         )
 
     if A.wants_call(text, named, last_endpoint):
-        return _call_reply(named or last_endpoint, text, memory, list_cursor, progress, trace, remembered)
+        return _call_reply(named or last_endpoint, text, memory, list_cursor, progress, trace, remembered, spec, last_api_exchange)
     search_text = text
     if named is None and memory and (last_endpoint or memory["turns"]):
         _report(progress, 12, "Working out what the message refers to")
         intent = _understand(text, spec, memory, last_endpoint, trace)
         target = M.resolve_endpoint(spec, intent.endpoint) if intent else None
-        if intent and intent.intent == "call":
+        # A plain "which endpoint ...?" always searches. The local model sometimes takes it for a command, or
+        # for a question about the endpoint already open.
+        looking = bool(_ASKS_WHICH.search(text)) and not _POINTS_BACK.search(text)
+        if intent and intent.intent == "call" and not looking:
             if target is None:
                 return _clarify("Which endpoint do you want to call? Name it, for example "
                                 f"`call {sample_call(spec)}`.", last_endpoint, list_cursor, trace)
@@ -455,15 +508,14 @@ def _answer_turn(
                 return _clarify(f"Do you mean `{_endpoint_name(target)}`? If so, say "
                                 f"`call {_endpoint_name(target)}`.",
                                 last_endpoint, list_cursor, trace)
-            return _call_reply(target, text, memory, list_cursor, progress, trace, remembered)
+            return _call_reply(target, text, memory, list_cursor, progress, trace, remembered, spec, last_api_exchange)
         if intent and intent.intent == "unclear":
             question = intent.clarification.strip()
             if not question or A.verify_endpoint_mentions(question, spec):
                 question = "I'm not sure what you mean. Which endpoint or task is this about?"
             return _clarify(question, last_endpoint, list_cursor, trace)
-        if intent and intent.intent == "ask_about_endpoint" and _ASKS_WHICH.search(text) \
-                and not _POINTS_BACK.search(text):
-            anaphoric = False      # the local model answered this from the endpoint already open
+        if intent and intent.intent in ("call", "ask_about_endpoint") and looking:
+            anaphoric = False
         elif intent and intent.intent == "ask_about_endpoint" and target is not None:
             last_endpoint, anaphoric = target, True
         elif intent and intent.intent == "search":
@@ -524,7 +576,7 @@ def _answer_turn(
     index_started = time.perf_counter()
     index_notice = ""
     try:
-        A.ensure_endpoint_index(spec)
+        (ensure_index or A.ensure_endpoint_index)(spec)
         _report(progress, 58, "Semantic endpoint index ready")
         _trace(
             trace,
@@ -533,9 +585,10 @@ def _answer_turn(
             endpoints=len(spec.endpoints),
             duration_ms=round((time.perf_counter() - index_started) * 1000, 2),
         )
+    except IndexPending:
+        raise
     except Exception as exc:
-        if isinstance(exc, provider.LocalModelTimeout):
-            index_notice = f"> **Search was limited.** {exc}\n\n"
+        index_notice = f"> **Search was limited.** {index_problem(exc)}\n\n"
         _report(progress, 58, f"Semantic index unavailable; using keyword matching ({exc})")
         _trace(
             trace,
@@ -545,17 +598,19 @@ def _answer_turn(
             duration_ms=round((time.perf_counter() - index_started) * 1000, 2),
         )
 
+    _report(progress, 60, "Putting the question into the API's own words")
+    phrases = _search_phrases(search_text, spec, trace)
     retrieval_started = time.perf_counter()
     # Candidate count follows the backend. Four keeps the weak LOCAL model focused while retaining
     # both halves of compound requests (event type + invitees) — larger sets made it ignore decisive
     # operation notes. That finding is about the 7B, not about retrieval, so DeepSeek takes more.
     k = provider.context_profile()["search_k"]
-    matches = (A.search_endpoints(search_text, k=k)
-               or A._find_endpoints(spec, search_text, limit=k))
+    matches = _search(spec, [search_text, *phrases], k)
     _trace(
         trace,
         "retrieval",
         input=search_text,
+        phrases=phrases,
         candidates=[{
             "method": endpoint.method,
             "path": endpoint.path,
@@ -612,10 +667,9 @@ def _answer_turn(
     prompt = (
         f"The user is looking for an endpoint in the {spec.base_url or 'onboarded'} API. "
         "The blocks below are nearest candidates, not guaranteed matches. Explain which candidates "
-        "fit using ONLY their documented facts. If none fit, say that plainly. Never mention or "
-        "recommend a plausible endpoint outside this candidate list. If the capability would require "
-        "an endpoint the spec does not document, say so. "
-        f"{A.SHORTENED_RULE}"
+        "fit using ONLY their documented facts. Never mention or "
+        "recommend a plausible endpoint outside this candidate list. "
+        f"{A.coverage_rule(len(matches), len(spec.endpoints))}{A.SHORTENED_RULE}"
         "Multiple candidates may cover separate parts of the request, so discuss each relevant "
         "candidate independently. This candidate list does NOT certify cross-endpoint handoffs. "
         "Do not turn it into an ordered workflow or say one candidate feeds another. If the user "
@@ -623,7 +677,8 @@ def _answer_turn(
         "retrieved evidence, then explain the independently documented operations. Similar "
         "resource words alone do not prove a handoff. "
         "Treat operation notes as decisive: they say what an endpoint really does, which its name may "
-        "not. When candidates have similar names, use their notes to explain how they differ. "
+        "not. If the documentation calls a candidate deprecated and another one does the task, recommend the "
+        "other one first. When candidates have similar names, use their notes to explain how they differ. "
         "Do not make a live call.\n\n"
         # Put the request before the potentially large evidence block. If a pathological spec still
         # reaches _fit_prompt's hard cap, the model must never lose the question it is answering.
@@ -644,6 +699,18 @@ def _answer_turn(
     return ChatReply(index_notice + answer, selected_focus, list_cursor, "discovery")
 
 
+class SearchSkipped(Exception):
+    """The user chose not to wait for the index."""
+
+
+def index_problem(exc: Exception | None) -> str:
+    """Why search fell back to keywords, for the user."""
+    if isinstance(exc, (provider.LocalModelTimeout, SearchSkipped)):
+        return str(exc)
+    return ("The local search model isn't available, so I matched by keyword instead. Check that Ollama is "
+            f"running and has `{provider.EMBED_MODEL}`.")
+
+
 def sample_call(spec: A.ApiSpec) -> str:
     """A simple call that exists in the LOADED API, for examples shown to the user."""
     simple = [e for e in spec.endpoints if e.method.upper() == "GET" and "{" not in e.path
@@ -651,6 +718,50 @@ def sample_call(spec: A.ApiSpec) -> str:
     chosen = next((e for e in simple if e.path.rstrip("/").endswith("/me")), None) or next(
         iter(simple or spec.endpoints), None)
     return _endpoint_name(chosen) if chosen else "GET /..."
+
+
+_TASK_VERBS = {"create", "add", "list", "get", "retrieve", "find", "search", "fetch", "update", "upload", "send",
+               "return", "make", "place", "delete", "cancel"}
+
+
+def _as_question(endpoint: A.Endpoint) -> str:
+    """ "Create a customer" becomes "How do I create a customer?"."""
+    words = endpoint.description.strip().rstrip(".").split()
+    verb = words[0].lower() if words else ""
+    verb = verb if verb in _TASK_VERBS else verb.removesuffix("s")
+    text = " ".join([verb, *words[1:]])
+    if verb in _TASK_VERBS and len(words) > 1 and len(text) <= 60 and ". " not in text:
+        return f"How do I {text}?"
+    return f"What does {_endpoint_name(endpoint)} do?"
+
+
+def starter_questions(spec: A.ApiSpec) -> list[str]:
+    """Up to three first messages built from the LOADED spec. The path with the most endpoints beneath it is
+    usually what the API is about: customers for Stripe, folders for Box."""
+    usable = [e for e in spec.endpoints if "{" not in e.path and not (
+        A.ENDPOINT_SCHEMAS.get((e.method.upper(), e.path)) or {}).get("deprecated")]
+    beneath = {e.path: sum(o.path.startswith(e.path.rstrip("/") + "/") for o in spec.endpoints) for e in usable}
+    chosen: list[A.Endpoint] = []
+    for method in ("POST", "GET"):
+        options = [e for e in usable if e.method.upper() == method and e.path not in {c.path for c in chosen}]
+        if options:
+            chosen.append(max(options, key=lambda e: beneath[e.path]))
+    return [*map(_as_question, chosen), f"call {sample_call(spec)}"] if spec.endpoints else []
+
+
+def next_question(endpoint: A.Endpoint) -> str:
+    """A follow-up to offer after a successful call. Worded as a search: "what next?" was answered from the
+    endpoint just used, which says nothing about the others."""
+    kind = M._path_type(endpoint.path).replace("_", " ")
+    plural = (kind[:-1] + "ies" if re.search(r"[^aeiou]y$", kind)
+              else kind + ("es" if kind.endswith(("s", "x", "ch", "sh")) else "s"))
+    return f"Which endpoints can I use with {plural}?"
+
+
+def recommends(answer: str, endpoint: A.Endpoint, spec: A.ApiSpec) -> bool:
+    """Whether the answer itself names `endpoint`. The warnings added below an answer name others."""
+    return any(M.resolve_endpoint(spec, f"{method} {path}") == endpoint
+               for method, path in A._MENTION_RE.findall(answer.split("[!]")[0]))
 
 
 def _endpoint_name(endpoint: A.Endpoint | None) -> str:
@@ -706,6 +817,34 @@ class FieldValue(BaseModel):
 
 class CallValues(BaseModel):
     values: list[FieldValue] = Field(default_factory=list)
+
+
+class PlannedValue(FieldValue):
+    docs_want: str = Field(default="", description=(
+        "For a number: the unit, scale or format this field's documentation asks for, quoted from it, and the unit "
+        "the user used. Empty only if the documentation names none."))
+    send: str = Field(default="", description=(
+        "Only when `docs_want` differs from what the "
+        "user used: the number as the documentation wants it, digits only. Otherwise empty."))
+
+
+class FieldNeed(BaseModel):
+    field: str = Field(description="A field name copied exactly from the list")
+    why: str = Field(description="One short, plain sentence: what to enter and why this task needs it")
+
+
+class Renamed(BaseModel):
+    last: str = Field(description="A field name copied exactly from the last request")
+    now: str = Field(description="The field that takes the same value here, copied exactly from the list")
+
+
+class CallPlan(BaseModel):
+    """The values the user gave, and what else this task needs."""
+    values: list[PlannedValue] = Field(default_factory=list)
+    needs: list[FieldNeed] = Field(default_factory=list)
+    continues_last: bool = Field(default=False, description=(
+        "True if this is another attempt at the task of the last request, or the user asked for the same values"))
+    renamed: list[Renamed] = Field(default_factory=list)
 
 
 def _schema_type(schema: dict) -> str:
@@ -826,16 +965,39 @@ def check_values(proposed: list[FieldValue], fields: list[dict], messages: list[
         if not quoted or not all(quoted):
             continue
         scalar = kind.removeprefix("array of ") if kind.startswith("array") else kind
+        said = quoted[0][0]
+        suggestion = None if kind.startswith("array") else _suggested(said, getattr(item, "send", ""), spec_field)
         try:
             values = [_typed(text, scalar, spec_field["enum"]) for text, _ in quoted]
         except ValueError:
-            continue
+            if suggestion is None:
+                continue
+            values = [None]             # "19.99" can't go in an integer field, but what it stands for can
         kept[name] = {
             "location": spec_field["location"], "name": spec_field["name"],
             "value": values if kind.startswith("array") else values[0],
             "earlier": min(index for _, index in quoted) < len(messages) - 1,
+            "at": min(index for _, index in quoted),
         }
+        if kind in ("integer", "number") or suggestion is not None:
+            kept[name]["docs"] = spec_field["desc"]     # whole: the unit is often in the second sentence
+        if suggestion is not None:      # blank until the user picks one
+            kept[name].update(value=None, said=said, typed=values[0], suggest=suggestion)
     return list(kept.values())
+
+
+def _suggested(said: str, send: str, field: dict) -> Any:
+    """The model's reading of a documented unit or format (90 -> 9000, 5 minutes -> 300, 90 -> "90.00"), or
+    None. It is only ever OFFERED next to the documentation: which units exist is the API's business, so the
+    code knows none and the user decides."""
+    send = send.strip()
+    if not re.fullmatch(r"-?\d+(?:\.\d+)?", send) or not re.search(r"\d", said) or not field["desc"]:
+        return None
+    try:
+        value = _typed(send, field["type"], [])
+    except ValueError:
+        return None
+    return None if str(value) == said.strip() else value
 
 
 def _typed(text: str, kind: str, enum: list) -> Any:
@@ -857,21 +1019,72 @@ def _typed(text: str, kind: str, enum: list) -> Any:
     return text
 
 
-def read_call_values(endpoint: A.Endpoint, text: str, memory: dict | None,
-                     trace: Trace | None = None) -> list[dict[str, Any]]:
-    """Values the user has already given for this endpoint, anywhere in the recent conversation."""
+def sent_values(prepared: PreparedCall) -> list[dict[str, Any]]:
+    """What the user approved and sent, field by field, so another attempt can start from it."""
+    found = [{"location": place, "name": name, "value": value}
+             for place, given in prepared.inputs.items() for name, value in given.items()]
+
+    def walk(node: Any, path: str) -> None:
+        for key, value in node.items():
+            name = f"{path}.{key}" if path else str(key)
+            if isinstance(value, dict):
+                walk(value, name)
+            else:
+                found.append({"location": "body", "name": name, "value": value})
+
+    if isinstance(prepared.body, dict):
+        walk(prepared.body, "")
+    return [v for v in found if v["value"] not in ("", None, []) and not is_secret_name(v["name"].split(".")[-1])]
+
+
+def _fits(value: Any, kind: str) -> bool:
+    if isinstance(value, bool):
+        return kind == "boolean"
+    return (isinstance(value, int) and kind in ("integer", "number") or isinstance(value, float) and kind == "number"
+            or isinstance(value, str) and kind not in ("integer", "number", "boolean") and not kind.startswith("array")
+            or isinstance(value, list) and kind.startswith("array"))
+
+
+def _carried(last: dict, fields: list[dict], renamed: list[Renamed]) -> list[dict[str, Any]]:
+    """Values of the last request for the fields this endpoint really has. The values never pass through the
+    model: it may only say that a field goes by another name here."""
+    known = {f["name"]: f for f in fields}
+    names = {r.last.strip("` ").removeprefix("body."): r.now.strip("` ").removeprefix("body.") for r in renamed}
+    out: dict[str, dict] = {}
+    for item in last.get("values") or []:
+        name = item["name"] if item["name"] in known else names.get(item["name"], "")
+        field = known.get(name)
+        if field and name not in out and _fits(item["value"], field["type"]):
+            out[name] = {"location": field["location"], "name": name, "value": item["value"], "earlier": False,
+                         "carried": item["name"]}
+    return list(out.values())
+
+
+def read_call_values(endpoint: A.Endpoint, text: str, memory: dict | None, last: dict | None = None,
+                     trace: Trace | None = None) -> tuple[list[dict[str, Any]], list[dict[str, str]]]:
+    """Values the user has already given for this endpoint, anywhere in the recent conversation, and what
+    else the task needs according to the field documentation."""
     fields = call_fields(endpoint)
+    turns = M.open_turns(memory)
     messages = [A.without_endpoint(message, endpoint).strip()
-                for message in [*M.user_messages(memory), text]]
+                for message in [*(t["content"] for t in turns), text]]
+    sent = [bool(t.get("sent")) for t in turns] + [False]
+    last = last if last and last.get("values") and last.get("available_to_chat") else None
+    failed = last is not None and not 200 <= (last.get("status_code") or 0) < 300
+    retry = failed and last["endpoint"] == _endpoint_name(endpoint)
     # "call it" gives no values, and must not become one: a model once offered it as a file name.
     messages = [message if A.command_residue(message) else "" for message in messages]
-    if not fields or not any(messages):
-        return []                       # "call it": nothing to read, so don't spend a model call
+    info = A.ENDPOINT_SCHEMAS.get((endpoint.method.upper(), endpoint.path)) or {}
+    plans = bool(provider.context_profile().get("plan_calls"))
+    # A spec can mark nothing as required and still reject an empty body. Then the docs are all there is.
+    unclear = plans and bool(info.get("request")) and not any(f["required"] for f in fields)
+    if not fields or not (any(messages) or unclear or retry):
+        return [], []                   # "call it": nothing to read, so don't spend a model call
     listed = "\n".join(
         f"- {f['location']}.{f['name']} ({f['type']}{', required' if f['required'] else ''})"
-        + (f": {f['desc'][:120]}" if f["desc"] else "")
+        + (f": {f['desc'][:None if plans else 120]}" if f["desc"] else "")
         + (f" [one of: {', '.join(map(str, f['enum'][:12]))}]" if f["enum"] else "")
-        for f in fields)
+        for f in sorted(fields, key=lambda f: (not f["required"], f["name"].count("."))))
     budget = A.MODEL_PROMPT_CHARS // 2
     if len(listed) > budget:            # required fields are listed first, so optional ones go
         listed = listed[:budget].rsplit("\n", 1)[0]
@@ -881,19 +1094,50 @@ def read_call_values(endpoint: A.Endpoint, text: str, memory: dict | None,
         "matching fields. Copy each value word for word from their messages. Leave out every field "
         "they gave no value for, and never use a sample or default. Prefer the newest message, and "
         f"ignore values that belonged to a different task.\n\nFields:\n{listed}\n\n"
-        f"User messages, oldest first:\n{said[-budget + 500:]}"
+        f"User messages, oldest first:\n{said[-budget + 500:] or '(none yet)'}"
     )
+    if plans:
+        prompt += (
+            "\n\nPut EVERY value the user gave in `values`, names and other words as well as numbers and IDs, from "
+            "all their messages. One phrase can hold several: \"5 copies in red for Ann\" gives a number, a color and a "
+            "name. Where the value is a quantity, also read that field's documentation and fill in `docs_want`, then "
+            "`send` if the number has to be converted. Then list in `needs` the other fields, at most 5, that this task will fail or be "
+            "incomplete without, judging from the documentation here. If the documentation says the request only "
+            "starts the task, include the fields that finish it in the same request. Leave out fields the user already gave, "
+            "and nice-to-haves. Never invent an ID or a value."
+            + (f"\n\nAbout the endpoint: {info['notes'][:1_500]}" if info.get("notes") else ""))
+        if last:                        # names only: a successful request's values stay on this computer
+            prompt += (
+                f"\n\nThe last request was {last['endpoint']}, and it {'failed' if failed else 'succeeded'}. It "
+                f"had these fields: {', '.join(v['name'] for v in last['values'])}. If this call continues that "
+                "task, set `continues_last`, and list in `renamed` each of those fields whose value belongs in a "
+                "field with another name here. Those values are carried over, so leave them out of `needs`."
+                + (f"\nThe error was: {_excerpt(redact_log_text(last.get('response') or ''), 800)}" if failed else ""))
     try:
-        proposed = A.ask_structured(CallValues, prompt).values
+        plan = A.ask_structured(CallPlan if plans else CallValues, prompt)
+        proposed = plan.values
     except provider.BackendSwitched:
         raise
     except Exception as exc:
         _trace(trace, "call_values", status="fallback", error=str(exc))
-        return []
+        return (_carried(last, fields, []) if retry else []), []
     values = check_values(proposed, fields, messages)
+    if last and (retry or getattr(plan, "continues_last", False)):
+        # Newer words win. Older ones are already in that request, in the form the user approved.
+        values = [v for v in values if not sent[v["at"]]]
+        fresh = {v["name"] for v in values}
+        values += [v for v in _carried(last, fields, getattr(plan, "renamed", [])) if v["name"] not in fresh]
+    given = {v["name"] for v in values}
+    known = {f"{f['location']}.{f['name']}": f for f in fields} | {f["name"]: f for f in fields}
+    needs: dict[str, dict[str, str]] = {}
+    for need in getattr(plan, "needs", []):
+        field = known.get(need.field.strip().strip("`"))        # only fields the spec really has
+        if field and field["name"] not in given and field["name"].count(".") < 3:
+            needs.setdefault(field["name"], {"location": field["location"], "name": field["name"],
+                                             "why": short_note(redact_chat_text(need.why.strip()), 220)})
     _trace(trace, "call_values", input=prompt, output=[p.model_dump() for p in proposed],
-           accepted=values, status="ok")
-    return values
+           accepted=values, needs=list(needs.values()), status="ok")
+    return values, list(needs.values())[:5]
 
 
 def _pointed_values(target: A.Endpoint, text: str, memory: dict | None, remembered: list[dict] | None,
@@ -918,25 +1162,94 @@ def _pointed_values(target: A.Endpoint, text: str, memory: dict | None, remember
     return out
 
 
+def _missing_ids(target: A.Endpoint, text: str, memory: dict | None, remembered: list[dict] | None,
+                 filled: set[str], spec: A.ApiSpec | None) -> list[dict[str, str]]:
+    """Things the user spoke of ("the customer we created") whose ID the app doesn't have."""
+    messages = [A.without_endpoint(m, target).strip() for m in [*M.user_messages(memory), text]]
+    out = []
+    for field in call_fields(target):
+        if field["name"] in filled or not M.mentions_existing(field, messages):
+            continue
+        kind = field["name"].split(".")[-1].replace("_", " ").removesuffix(" id")
+        if M.matching_items(remembered or [], target, field):
+            why = f"I remember more than one possible {kind}. Choose the right one in the form."
+        else:
+            listing = next((e for e in spec.endpoints if e.method.upper() == "GET" and "{" not in e.path
+                            and M._path_type(e.path) == M._kind_of(field)), None) if spec else None
+            why = (f"You mentioned a {kind}, but I don't have its ID. I only remember results until the page is "
+                   "refreshed or the app restarts. Paste the ID here"
+                   + (f", or find it with `{_endpoint_name(listing)}`." if listing else "."))
+        out.append({"location": field["location"], "name": field["name"], "why": why})
+    return out
+
+
+def is_deprecated(endpoint: A.Endpoint) -> bool:
+    info = A.ENDPOINT_SCHEMAS.get((endpoint.method.upper(), endpoint.path)) or {}
+    return bool(info.get("deprecated")) or bool(re.search(
+        r"(?i)\b(?:method|endpoint|operation|api) (?:is|has been) (?:now )?deprecated", info.get("notes") or ""))
+
+
+def is_blank(body: Any, item: dict[str, Any], inputs: dict[str, dict]) -> bool:
+    """Whether the form has no value for this field."""
+    if item["location"] != "body":
+        return not str((inputs.get(item["location"]) or {}).get(item["name"]) or "").strip()
+    for key in item["name"].split("."):
+        body = body.get(key) if isinstance(body, dict) else None
+    return body in (None, "")
+
+
+def drop_blanks(body: Any, names: list[str]) -> Any:
+    """`body` without the suggested fields the user left blank. An empty text can mean "clear this"."""
+    for name in names if isinstance(body, dict) else []:
+        *parents, leaf = name.split(".")
+        trail = [body]
+        for key in parents:
+            trail.append(trail[-1].get(key) if isinstance(trail[-1], dict) else None)
+        if isinstance(trail[-1], dict) and trail[-1].get(leaf, 0) in ("", None):
+            del trail[-1][leaf]
+            for holder, key in zip(reversed(trail[:-1]), reversed(parents)):
+                if holder.get(key) == {}:
+                    del holder[key]
+    return body
+
+
 def _call_reply(target: A.Endpoint, text: str, memory: dict | None, cursor: int,
-                progress: Progress | None, trace: Trace | None, remembered: list[dict] | None = None) -> ChatReply:
-    _report(progress, 60, "Reading any values you gave")
-    values = read_call_values(target, text, memory, trace)
+                progress: Progress | None, trace: Trace | None, remembered: list[dict] | None = None,
+                spec: A.ApiSpec | None = None, last: dict | None = None) -> ChatReply:
+    _report(progress, 60, "Reading what you told me and what this request needs")
+    values, needs = read_call_values(target, text, memory, last, trace)
     pointed = _pointed_values(target, text, memory, remembered, values)
+    filled = {v["name"] for v in [*values, *pointed]}
+    missing = _missing_ids(target, text, memory, remembered, filled, spec)
+    told = {n["name"] for n in missing}
+    needs = missing + [n for n in needs if n["name"] not in filled | told]
     answer = f"Here's the request for `{_endpoint_name(target)}`."
-    if values:
+    if is_deprecated(target):
+        notes = (A.ENDPOINT_SCHEMAS.get((target.method.upper(), target.path)) or {}).get("notes") or ""
+        answer += "\n\n**The docs say this endpoint is being retired.** " + short_note(notes, 300) + "\n\n"
+    told_me, carried = [v for v in values if not v.get("carried")], [v for v in values if v.get("carried")]
+    if told_me:
         answer += " I filled in what you told me:\n\n" + "\n".join(
-            f"- `{v['name']}`: {param_input_text(v['value'])}"
-            + (" (from an earlier message)" if v["earlier"] else "") for v in values) + "\n\n"
+            (f"- `{v['name']}`: you said {v['said']}, but the docs may want {v['suggest']}. **Choose one in the form.**"
+             if "suggest" in v else f"- `{v['name']}`: {param_input_text(v['value'])}")
+            + (" (from an earlier message)" if v["earlier"] else "")
+            + (f" The docs say: “{v['docs']}”" if v.get("docs") else "") for v in told_me) + "\n\n"
+    if carried:                         # names only: Chat text is sent to the model
+        answer += ("\n\nI kept these from your last request: " + ", ".join(
+            f"`{v['name']}`" + (f" (was `{v['carried']}`)" if v["carried"] != v["name"] else "") for v in carried)
+            + ". Check them in the form.\n\n")
     if pointed:
         # Neither the ID nor the name goes in Chat text, because Chat text is sent to the model.
         answer += (" I also filled in " + ", ".join(f"`{v['name']}`" for v in pointed)
                    + " from an earlier result, because you referred to it. Check it in the form.")
         values += pointed
+    if needs:
+        answer += ("\n\n**Still needed for this:**\n\n"
+                   + "\n".join(f"- `{n['name']}`: {n['why']}" for n in needs) + "\n\n")
     answer += " Fill in what's missing below. Nothing is sent until you confirm."
     _report(progress, 100, "Request form ready")
     _trace(trace, "route", route="call", endpoint=_endpoint_name(target))
-    return ChatReply(answer, target, cursor, "call", values)
+    return ChatReply(answer, target, cursor, "call", values, needs)
 
 
 def blank_help(schema: Any, names: list[str]) -> dict[str, str]:
@@ -1167,6 +1480,7 @@ def prepare_call(
         content_type=content_type if has_body else "",
         files=files,
         extra_auth=extra_auth,
+        inputs={"path": dict(path_values), "query": dict(query_values)},
     )
 
 
@@ -1271,10 +1585,30 @@ def api_result_chat_message(prepared: PreparedCall, result: str) -> str:
                 if message:
                     prefix = f"`{parameter}`: " if parameter else ""
                     lines.append(f"- {prefix}{message}")
-    lines.append(
-        "The masked request and response are attached to the Chat context for the next correction."
-    )
     return "\n\n".join(lines)
+
+
+def _replacements(spec: A.ApiSpec, endpoint: A.Endpoint, trace: Trace | None) -> list[A.Endpoint]:
+    """Endpoints that may do the same task, when the docs say this one is being retired."""
+    if not is_deprecated(endpoint):
+        return []
+    notes = (A.ENDPOINT_SCHEMAS.get((endpoint.method.upper(), endpoint.path)) or {}).get("notes") or ""
+    try:
+        task = f"{endpoint.description}. {short_note(notes, 300)}"
+        found = _search(spec, [task, *_search_phrases(task, spec, trace)], 8)
+    except provider.BackendSwitched:
+        raise
+    except Exception as exc:
+        _trace(trace, "replacements", status="fallback", error=str(exc))
+        return []
+    return [e for e in found if e != endpoint and not is_deprecated(e)]
+
+
+def endpoint_to_use(guidance: str, endpoint: A.Endpoint, spec: A.ApiSpec) -> A.Endpoint:
+    """The endpoint a review ends on, or the one that failed."""
+    named = [M.resolve_endpoint(spec, f"{method} {path}")
+             for method, path in A._MENTION_RE.findall(guidance.split("[!]")[0])]
+    return next((e for e in reversed(named) if e), endpoint)
 
 
 def analyze_api_result(
@@ -1288,16 +1622,17 @@ def analyze_api_result(
     evidence = A.endpoint_listing([endpoint], param_detail=True)
     masked_request = prepared.model_view()
     safe_result = _excerpt(redact_log_text(result))
+    others = _replacements(spec, endpoint, trace)
     prompt = (
-        "Review this failed API call using ONLY the documented endpoint evidence and the actual "
-        "server response below. Explain the concrete cause. Then draft the corrected next request "
-        "for the same endpoint, including exact query/path values or a JSON body when the evidence "
-        "supports them. Never invent a field or claim the corrected request was sent. If the server "
-        "error reveals a rule missing from the OpenAPI schema, label it as a server-reported rule. "
-        "Use `<credential>` only; never request that a secret be pasted into Chat. If a necessary "
-        "value is unknown, name the value the user must supply instead of fabricating it. "
-        f"{A.SHORTENED_RULE}\n\n"
-        f"Documented endpoint:\n{evidence}\n\n"
+        "This API call failed. In at most three short, plain sentences, tell the user what was wrong and what to "
+        "change. Use ONLY the server response and the documentation below. Start with the cause. Don't explain "
+        "what was fine, don't list alternatives, and don't write out a request: the app opens a filled-in form. "
+        "If the fix needs a value you don't have, say which one. Never invent a value, and never ask for a "
+        "password or token in Chat. End by naming the one endpoint to use next, as `METHOD /path`: "
+        + (f"{_endpoint_name(endpoint)} is being retired, so if one of these does the same task, name it instead:\n"
+           + "\n".join(f"- {_endpoint_name(e)}: {e.description}" for e in others) if others
+           else f"`{_endpoint_name(endpoint)}`, unless the response says another one is needed.")
+        + f"\n\nDocumented endpoint:\n{evidence}\n\n"
         f"Failed masked request:\n{masked_request}\n\n"
         f"Actual server result:\n{safe_result}"
     )
@@ -1309,7 +1644,7 @@ def analyze_api_result(
         response=safe_result,
     )
     answer, warning = _with_notice(lambda: A.grounded_answer_text(prompt, spec))
-    candidate_warning = verify_candidate_mentions(answer, [endpoint], spec)
+    candidate_warning = verify_candidate_mentions(answer, [endpoint, *others], spec)
     guidance = answer
     for note in (warning, candidate_warning):
         if note and note not in guidance:
@@ -1370,7 +1705,8 @@ def ask_about_result(spec: A.ApiSpec, prepared: PreparedCall, safe_result: str, 
     return _with_warning(answer, warning)
 
 
-def request_body_example(endpoint: A.Endpoint, values: list[dict[str, Any]] | None = None) -> Any:
+def request_body_example(endpoint: A.Endpoint, values: list[dict[str, Any]] | None = None,
+                         needs: list[dict[str, str]] | None = None) -> Any:
     """The starting request body: required fields only, BLANK unless the user gave a value.
 
     A sample is never filled in, because an untouched sample is sent as if the user chose it: that
@@ -1387,7 +1723,20 @@ def request_body_example(endpoint: A.Endpoint, values: list[dict[str, Any]] | No
         for item in values or []:
             if item["location"] == "body":
                 set_body_field(body, item["name"], item["value"])
+        kinds = {f["name"]: f["type"] for f in call_fields(endpoint)} if needs else {}
+        have = {item["name"] for item in values or []}
+        for need in needs or []:
+            if need["location"] == "body" and need["name"] not in have and not _holds(body, need["name"]):
+                set_body_field(body, need["name"], "" if kinds.get(need["name"]) == "string" else None)
     return body
+
+
+def _holds(body: Any, name: str) -> bool:
+    for key in name.split("."):
+        if not isinstance(body, dict) or key not in body:
+            return False
+        body = body[key]
+    return True
 
 
 def set_body_field(body: dict, name: str, value: Any) -> None:

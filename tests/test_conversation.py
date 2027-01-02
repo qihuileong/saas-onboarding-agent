@@ -38,7 +38,7 @@ prompts, script = [], {}
 
 def fake_structured(schema, prompt):
     prompts.append(prompt)
-    answer = script.get(schema.__name__)
+    answer = script.get(schema.__name__) or (script.get("CallValues") if schema.__name__ == "CallPlan" else None)
     if answer is None:
         raise RuntimeError("no scripted answer")
     return schema(**answer)
@@ -101,8 +101,51 @@ LIST_USERS = M.resolve_endpoint(spec, "GET /users")
 stay = {"intent": "ask_about_endpoint", "endpoint": "POST /folders"}
 ask("which endpoint lists people?", dict(M.new_conversation(), turns=[{"role": "user", "content": "x"}]), CREATE, ChatIntent=stay)
 check(len(seen_routes) == 1, "'which endpoint ...' searches, even if the model thinks it's about the open one")
+ask("which endpoint lists people?", dict(M.new_conversation(), turns=[{"role": "user", "content": "x"}]), CREATE,
+    ChatIntent=dict(stay, intent="call"))
+check(len(seen_routes) == 2, "or takes it for a command to call the open one")
+seen_routes.pop()
 ask("which endpoint did we just use?", dict(M.new_conversation(), turns=[{"role": "user", "content": "x"}]), CREATE, ChatIntent=stay)
 check(len(seen_routes) == 1, "but a question pointing back stays with it")
+
+searched, results = [], {}
+A.search_endpoints = lambda query, k=8: searched.append(query) or [ep(n) for n in results.get(query, [])][:k]
+was_active, provider.PROVIDER_STATUS["active"] = provider.PROVIDER_STATUS["active"], "deepseek"
+results = {"let a coworker in": ["GET /folders/{folder_id}/items", "GET /users", "DELETE /files/{file_id}"],
+           "Create a collaboration": ["POST /collaborations", "GET /users"]}
+ask("let a coworker in", answer="Use POST /collaborations.",
+    SearchPhrases={"phrases": [" Create a collaboration ", "", "Create a collaboration", "Invent a teleport", "a", "b"]})
+check(searched == ["let a coworker in", "Create a collaboration", "Invent a teleport", "a"],
+      "search uses the user's words and at most 3 clean phrases")
+listed = prompts[-1]
+check("[required body fields (optional body): item, accessible_by, role]" in listed.replace("mandatory body", "optional body")
+      and "[optional body fields: " in listed and "can_view_path" in listed.split("[optional body fields: ")[1],
+      "candidates list their optional fields too")
+check("only the 4 closest matches out of 296 endpoints" in listed and "does not document, say so" not in listed
+      and "all the endpoints" in A.coverage_rule(3, 3), "a search that finds nothing isn't proof that the API lacks it")
+order = [listed.find(name) for name in ("GET /folders/{folder_id}/items", "POST /collaborations", "GET /users",
+                                        "DELETE /files/{file_id}")]
+check(-1 not in order and order == sorted(order) and "teleport" not in listed,
+      "results take turns without repeats, and a made-up phrase adds nothing")
+searched.clear()
+reply = ask("let a coworker in", answer="ok")
+check(searched == ["let a coworker in"] and reply.route == "discovery", "if rewording fails, the user's words still search")
+searched.clear()
+provider.PROVIDER_STATUS["active"] = "ollama"
+ask("let a coworker in", answer="ok", SearchPhrases={"phrases": ["Create a collaboration"]})
+check(searched == ["let a coworker in"] and len(prompts) == 1, "the local model isn't asked to reword")
+provider.PROVIDER_STATUS["active"] = "deepseek"
+
+
+def dies(schema, prompt):
+    provider.PROVIDER_STATUS["active"] = "ollama"
+    raise provider.BackendSwitched("DeepSeek stopped.")
+
+
+A.ask_structured = dies
+reply = ask("let a coworker in", answer="ok")
+check("The AI model changed" in reply.text and reply.route == "discovery", "DeepSeek failing there switches model and answers")
+A.ask_structured, provider.PROVIDER_STATUS["active"] = fake_structured, was_active
 A.search_endpoints = UI_SEARCH
 
 print("\n=== 2. values from Chat (#11) ===")

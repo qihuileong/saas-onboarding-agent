@@ -19,12 +19,13 @@ from dataclasses import dataclass, field
 from typing import Any, Callable
 from pydantic import BaseModel, Field
 from collections import Counter
+from endpoint_index import embed_in_batches
 from scraper import crawl
 from urllib.parse import quote, unquote, urlencode, urlparse, urljoin, urlunparse
 from langchain_core.messages import SystemMessage, trim_messages
 from redaction import mask_placeholders, protect, redact_chat_text, redact_log_text, scrub
 
-API_VERSION = 10
+API_VERSION = 12
 
 SECRETS: dict[str, str] = {}   # host -> token ("host#2" for a second one). Never enters `messages`, so the model never sees it.
 DOC_CORPUS: list[str] = []           # all doc text fetched so far (grounding evidence)
@@ -292,7 +293,6 @@ extractor = llm.with_structured_output(ApiSpec)
 embedder = provider.embeddings()   # always local: DeepSeek has no embedding endpoint
 ENDPOINT_INDEX: list[Endpoint] = []          # endpoints in the current spec, parallel to ENDPOINT_VECS
 ENDPOINT_VECS: list[list[float]] = []        # their embedding vectors
-EMBED_BATCH = 100
 _INDEX_TIMED_OUT: ApiSpec | None = None       # don't wait the full limit again on every question
 _INDEXED_FOR: ApiSpec | None = None          # which spec the current index was built for (lazy build)
 
@@ -311,14 +311,8 @@ def build_endpoint_index(spec: ApiSpec) -> None:
     if not spec.endpoints:
         return
     try:
-        texts, vectors = [_endpoint_text(e) for e in spec.endpoints], []
-        started = time.monotonic()
-        # In batches: Ollama's embedding process died on 1,300 endpoints in one request.
-        for start in range(0, len(texts), EMBED_BATCH):
-            if time.monotonic() - started > provider.OLLAMA_SEARCH_SECONDS:
-                raise TimeoutError
-            vectors += embedder.embed_documents(texts[start:start + EMBED_BATCH])
-        ENDPOINT_VECS = vectors
+        ENDPOINT_VECS = embed_in_batches([_endpoint_text(e) for e in spec.endpoints],
+                                         embedder.embed_documents, provider.OLLAMA_SEARCH_SECONDS)
     except Exception as exc:
         if not provider.is_timeout(exc):
             raise
@@ -339,6 +333,11 @@ def ensure_endpoint_index(spec: ApiSpec) -> None:
         raise provider.search_timeout()
     build_endpoint_index(spec)
     _INDEXED_FOR = spec
+
+def use_endpoint_index(spec: ApiSpec, vectors: list) -> None:
+    """Install an index that was built in the background (see endpoint_index.py)."""
+    global ENDPOINT_INDEX, ENDPOINT_VECS, _INDEXED_FOR
+    ENDPOINT_INDEX, ENDPOINT_VECS, _INDEXED_FOR = list(spec.endpoints), list(vectors), spec
 
 def _cosine(a: list[float], b: list[float]) -> float:
     dot = sum(x * y for x, y in zip(a, b))
@@ -577,8 +576,7 @@ def extract_from_pages(pages) -> ApiSpec:
     return _clean(ApiSpec(base_url=base, auth_method=auth, endpoints=endpoints))
 
 def _load_spec(source: str) -> dict:
-    """Load a spec from an http(s) URL or a local file. JSON or YAML — yaml.safe_load parses
-    both (YAML is a JSON superset), so no extension sniffing needed. Returns the parsed mapping."""
+    """Load a spec from an http(s) URL or a local file. Returns the parsed mapping."""
     if source.startswith("file://"):
         source = source[7:]
         if re.match(r"/[A-Za-z]:", source):   # file:///C:/... — drop the leading slash on Windows
@@ -590,7 +588,16 @@ def _load_spec(source: str) -> dict:
     else:
         with open(source, "r", encoding="utf-8") as f:
             raw = f.read()
-    return yaml.safe_load(raw)
+    return _parse_spec_text(raw)
+
+def _parse_spec_text(raw: str) -> Any:
+    """JSON or YAML, decided by the content: many spec links have no extension. The YAML reader accepts
+    both, but took 6 seconds on Stripe's 5 MB of JSON, against 0.04 for the JSON reader."""
+    raw = raw.removeprefix("\ufeff")       # some Windows editors start the file with this mark
+    try:
+        return json.loads(raw)
+    except ValueError:                      # YAML, or JSON with slips that YAML tolerates
+        return yaml.load(raw, Loader=getattr(yaml, "CSafeLoader", yaml.SafeLoader))
 
 _NAME_MAPS = {"properties", "patternProperties", "$defs", "definitions", "schemas"}
 _DATA_KEYS = {"example", "examples", "default", "enum", "const"}
@@ -1406,6 +1413,18 @@ NOTES_BUDGET_MULTI = _PROFILE["notes_multi"]
 TREE_MAX_DEPTH = 12          # deepest real nesting seen is 6; this only stops pathological specs
 
 # Every prompt that carries spec text includes this, so a cut is reported in words a user understands.
+def coverage_rule(shown: int, total: int) -> str:
+    """What the model may conclude when no candidate fits. Search can miss, and "the spec does not
+    document this" was said of Stripe's payment endpoint, which had ranked 12th."""
+    if shown >= total:
+        return "These are all the endpoints this API documents. If none fit, say the API documents none for this. "
+    return (
+        f"These are only the {shown} closest matches out of {total} endpoints, and search can miss. If none "
+        "fit, say you didn't find it among the closest matches, and suggest rephrasing the question or "
+        "looking through the full list of endpoints. Never say or imply that the API or its spec lacks, does "
+        "not support or does not document something. ")
+
+
 SHORTENED_RULE = (
     "If any part above or below says it was shortened or TRUNCATED, tell the user in plain words that "
     "you saw a shortened version, for example: \"Shortened here. Ask about this endpoint by name for "
@@ -1983,6 +2002,12 @@ def endpoint_listing(
                          f"required]")
         else:
             body_tail = "  [no request body]"
+        if include_notes and not param_detail:      # elsewhere the full request shape lists them
+            optional = [name for name in _object_properties(info.get("request") or {}) if name not in (br or [])]
+            limit = provider.context_profile().get("optional_fields", 0)
+            if optional and limit:
+                more = f", and {len(optional) - limit} more not shown" if len(optional) > limit else ""
+                body_tail += f"  [optional body fields: {', '.join(optional[:limit])}{more}]"
         if ctype and ctype != "application/json":
             body_tail += f"  [!] the body must be sent as {ctype}; plain JSON would be rejected"
         if info.get("deprecated"):
@@ -3205,10 +3230,9 @@ if __name__ == "__main__":
                             "NOT guaranteed relevant), each with its documented response fields. Tell "
                             "the user which one(s) do what they asked - and if they're after a specific "
                             "value, which endpoint's response field holds it - using ONLY these "
-                            "candidates and their listed fields. If none fit, say so plainly and note "
-                            "what these cover. Do not mention, imply, or recommend a plausible "
-                            "endpoint that is not in the candidate list; if the API would need a "
-                            "missing endpoint, say that this spec does not document one. Nested "
+                            "candidates and their listed fields. Do not mention, imply, or recommend a "
+                            "plausible endpoint that is not in the candidate list. "
+                            + coverage_rule(len(matches), len(last_spec.endpoints)) + "Nested "
                             "response shapes are given in full where "
                             "available - use them when the user asks for a field inside an "
                             "object or array. " + SHORTENED_RULE +
