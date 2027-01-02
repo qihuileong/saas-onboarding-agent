@@ -14,6 +14,13 @@ import agent as A
 import provider
 import ui_service as UI
 
+# Loading an API prepares search in the background. Keep this suite away from a real Ollama.
+def _no_search(*_args):
+    raise ConnectionError("no search model in tests")
+
+
+A.embedder = type("NoSearch", (), {"embed_documents": _no_search, "embed_query": _no_search})()
+
 FIXTURES = Path(__file__).resolve().parent / "fixtures"
 failures = 0
 
@@ -238,9 +245,57 @@ at.text_area[-1].input('{"attributes": {"name": "a.txt", "parent": {"id": "55"}}
 at.run()
 check(not at.exception and any('"id": "55"' in e.value for e in at.code) and "Check before sending" not in shown(at), "but not once the user has changed the ID")
 check(not any("3344" in p for p in prompts), "the ID never reaches the model")
+prompts.clear()
 say(at, "which endpoint shares it")
-check('POST /folders returned 1 folder: "dec testing"' in prompts[-1] and "3344" not in prompts[-1],
+check(any('POST /folders returned 1 folder: "dec testing"' in p for p in prompts) and not any("3344" in p for p in prompts),
       "the model is told what the call returned, without the ID")
+
+print("\n=== layout: one line for what is done, open for what needs the user ===")
+def fold(at, start):
+    return next(e for e in at.expander if e.label.startswith(start))
+
+
+at = AppTest.from_file("streamlit_app.py", default_timeout=60).run()
+check("See what went wrong" not in labels(at.expander) and "How it works" in shown(at), "the first page has nothing to debug")
+onboard(at, "missing.yaml")
+check("See what went wrong" in labels(at.expander) and not at.exception, "a failed load offers its details")
+at = app("auth_variants.yaml")
+check(fold(at, "**Credentials** · none saved").proto.expanded
+      and not any(e.proto.expanded for e in at.expander if "endpoints" in e.label),
+      "a loaded API folds away, missing credentials stay open")
+check([h.value for h in at.header] == ["SaaS API Onboarding Agent"] and "Loaded: **api.example.test**" in shown(at),
+      "the page says what it is and which API is loaded")
+methods = labelled(at.selectbox, "Authentication method")
+check(sum(s.label == "Authentication method" for s in at.selectbox) == 1, "the login method is chosen in one place")
+check(labels(at.button).count("Onboard API") == 1, "the link box is drawn once")
+secret_box = next(t for t in at.text_input if str(t.key).startswith("credential::"))
+saved_scheme = str(secret_box.key).rsplit("::", 1)[-1]
+secret_box.input("layout-secret")
+at.run()
+check(not fold(at, "**Credentials** · ✅ 1 saved").proto.expanded and not at.exception, "a saved credential folds away")
+other = next(o for o in methods.options if f"`{saved_scheme}`" not in o)
+labelled(at.selectbox, "Authentication method").select(other)
+at.run()
+check(at.session_state["chosen_scheme"] != saved_scheme and "**Credentials** · ✅ 1 saved" in labels(at.expander)
+      and any("layout-secret" == at.session_state[k] for k in at.session_state.filtered_state if str(k).startswith("credential::")),
+      "switching method inside keeps the section as it is, and the saved credential")
+
+at = app("calendly.yaml")
+labelled(at.text_input, "Personal access token (PAT)").input("layout-secret")
+at.run()
+labelled(at.selectbox, "Endpoint").select("GET /users/me")
+at.run()
+check("Request · edit or send again" not in labels(at.expander), "a new request is open")
+send(at, 'Status: 200\nBody: {"resource": {"name": "A"}}')
+check(not at.exception and not fold(at, "Request · edit or send again").proto.expanded
+      and "HTTP 200" in shown(at), "after a success the form folds away and the response shows")
+click(at, "Prepare request")
+at.run()
+check("Request · edit or send again" not in labels(at.expander) and "HTTP 200" not in shown(at),
+      "preparing again opens it and clears the old response")
+send(at, 'Status: 422\nBody: {"message": "no"}')
+check("Request · edit or send again" not in labels(at.expander) and "HTTP 422" in shown(at),
+      "a failed request stays open to correct")
 
 print("\n" + (f"{failures} FAILURE(S)" if failures else "ALL PASS"))
 raise SystemExit(1 if failures else 0)

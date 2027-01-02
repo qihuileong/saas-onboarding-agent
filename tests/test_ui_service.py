@@ -67,6 +67,11 @@ workflow_candidates = [
         ("POST", "/invitees"),
     )
 ]
+def no_model(*_args):
+    raise RuntimeError("no AI model in this suite")
+
+
+A.ask_structured = no_model         # a question that searches would otherwise make a real DeepSeek call
 original_ensure_index = A.ensure_endpoint_index
 original_search_endpoints = A.search_endpoints
 original_live_answer = A.grounded_answer_text

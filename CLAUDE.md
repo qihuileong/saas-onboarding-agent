@@ -16,6 +16,7 @@ Dependencies are managed with uv. Python 3.14+.
 - `streamlit_app.py`: browser UI and session state
 - `ui_service.py`: chat routing, call preparation and execution, traces; no Streamlit imports
 - `agent.py`: LangGraph agent, OpenAPI parsing, endpoint search, terminal loop
+- `endpoint_index.py`: builds the search index in the background, with a time limit
 - `provider.py`: the only place models are built; DeepSeek with an announced Ollama fallback
 - `session_memory.py`: conversation memory and remembered IDs, never written to disk
 - `redaction.py`: every credential-redaction rule
@@ -24,6 +25,8 @@ Dependencies are managed with uv. Python 3.14+.
 ## Rules
 - **Parse before you prompt.** If an OpenAPI spec exists, plain code reads it. The LLM extracts only from pages
   that contain real `METHOD /path` evidence; otherwise onboarding stops.
+- **Search in the API's own words.** DeepSeek rewords each question before search, which is always local and only
+  returns endpoints from the loaded spec.
 - **Check the output.** Endpoints named in a spec-based answer are checked against the spec.
 - **Never fail silently.** Truncated context, scraped specs and model fallbacks must all be announced.
 - **A person approves every real request.** Keep the prepare, review, send flow.

@@ -7,6 +7,7 @@ Run it on both after changing prompts or routing. It never sends a request to th
 
 from __future__ import annotations
 
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 import sys
 import time
@@ -173,6 +174,42 @@ M.remember_turn(memory, box, "I need a folder called Q3 Reports inside folder 48
 reply = ask(box, "yes, do it", memory=memory, last_endpoint=create)
 check(UI.request_body_example(create, reply.values) == {"name": "Q3 Reports", "parent": {"id": "4821"}},
       "values from an earlier message are filled in")
+
+print("\n=== 6. everyday words find the right endpoint ===")
+EVERYDAY = {"box": [
+    ("make a new folder", "POST /folders"), ("put a file into box", "POST /files/content"),
+    ("get a copy of a file onto my computer", "GET /files/{file_id}/content"),
+    ("let a coworker into a folder", "POST /collaborations"),
+    ("see what's inside a folder", "GET /folders/{folder_id}/items"),
+    ("find a document by its name", "GET /search"), ("throw away a file", "DELETE /files/{file_id}"),
+    ("leave a note on a file", "POST /comments"),
+], "calendly": [
+    ("call off a meeting", "POST /scheduled_events/{uuid}/cancellation"), ("book someone into a slot", "POST /invitees"),
+    ("what meetings do I have coming up", "GET /scheduled_events"),
+    ("who is attending a meeting", "GET /scheduled_events/{uuid}/invitees"),
+    ("get notified when somebody books", "POST /webhook_subscriptions"),
+    ("mark that a guest never turned up", "POST /invitee_no_shows"),
+]}
+if provider.context_profile()["search_phrases"]:        # the local model searches with the user's words alone
+    missed = []
+    for source, questions in EVERYDAY.items():
+        api = A.onboard(str(SPEC.parent / {"box": "box-openapi3.json", "calendly": "calendly.yaml"}[source]))
+        A.ensure_endpoint_index(api)
+        with ThreadPoolExecutor(6) as pool:
+            phrases = list(pool.map(lambda q: UI._search_phrases(q[0], api, None), questions))
+        for (text, wanted), extra in zip(questions, phrases):
+            if wanted not in [UI._endpoint_name(e) for e in UI._search(api, [text, *extra], 8)]:
+                missed.append(f"{text} -> {wanted} (searched: {extra})")
+    print("\n".join(missed))
+    check(len(missed) <= 1, f"{sum(map(len, EVERYDAY.values())) - len(missed)} of 14 found in the top 8 (13 needed)")
+
+print("\n=== 7. not finding something isn't proof that it doesn't exist ===")
+import re
+OVERCLAIM = re.compile(r"(?i)(?:\b(?:api|spec|documentation|docs)\b[^.\n]{0,40}(?:does not|doesn't|do not|don't) "
+                       r"(?:document|support|offer|provide|have|include)|no such endpoint)")
+for task in ("Which endpoint sends a fax?", "Which endpoint issues a payroll payment to an employee?"):
+    missing = ask(box, task)
+    check(missing.route == "discovery" and not OVERCLAIM.search(missing.text), f"no overclaim: {task}")
 
 
 if failures:

@@ -273,6 +273,14 @@ def labelled(elements, label):
     return next(e for e in elements if e.label == label)
 
 
+# Loading an API prepares search in the background. Keep this suite away from a real Ollama.
+def _no_search(*_args):
+    raise ConnectionError("no search model in tests")
+
+
+searcher = A.embedder
+A.embedder = type("NoSearch", (), {"embed_documents": _no_search, "embed_query": _no_search})()
+
 at = AppTest.from_file("streamlit_app.py", default_timeout=60).run()
 labelled(at.text_input, "Docs URL or local spec path").input(
     write("page", {"/me": {"get": {"responses": OK}}}, server="https://{company}.example.com"))
@@ -287,6 +295,7 @@ shown = " ".join(e.value for e in at.code)
 check(not at.exception and "https://acme.example.com/me" in shown and "Bearer <credential>" in shown,
       "address and login method set in the sidebar reach the request")
 
+A.embedder = searcher
 print("=== 9. Time limits ===")
 
 

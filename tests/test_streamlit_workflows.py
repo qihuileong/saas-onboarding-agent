@@ -21,7 +21,16 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 from streamlit.testing.v1 import AppTest
 
+import agent as A
 import ui_service as UI
+
+
+# Loading an API prepares search in the background. Keep this suite away from a real Ollama.
+def _no_search(*_args):
+    raise ConnectionError("no search model in tests")
+
+
+A.embedder = type("NoSearch", (), {"embed_documents": _no_search, "embed_query": _no_search})()
 
 
 ROOT = Path(__file__).resolve().parent
@@ -119,7 +128,7 @@ print("=== 1. empty and onboarded application ===")
 empty = AppTest.from_file("streamlit_app.py", default_timeout=30).run()
 assert_no_exceptions(empty, "the empty application renders without an exception")
 check(
-    any("Enter an API documentation URL" in info.value for info in empty.info),
+    any("Paste a link to an API's docs" in info.value for info in empty.info),
     "the empty state tells the user how to begin",
 )
 check(

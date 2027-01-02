@@ -21,10 +21,11 @@ import agent as A
 import provider
 import session_memory as M
 from agent import param_input_text, parse_param_input  # noqa: F401 - used by the page
+from endpoint_index import IndexPending
 from redaction import (is_secret_name, mask_placeholders, redact_body_text, redact_chat_text, redact_json,
                        redact_log_text, redact_url)
 
-API_VERSION = 20
+API_VERSION = 23
 
 Progress = Callable[[int, str], None]
 Trace = Callable[[str, dict[str, Any]], None]
@@ -246,17 +247,20 @@ def answer_question(
     remembered: list[dict] | None = None,
     progress: Progress | None = None,
     trace: Trace | None = None,
+    ensure_index: Callable[[A.ApiSpec], None] | None = None,
 ) -> ChatReply:
-    """Answer one UI chat turn. `remembered` holds earlier results' IDs; it never reaches the model.
-    `memory` is the conversation from `session_memory`; without it the
-    turn stands alone.
+    """Answer one UI chat turn. `ensure_index` is called only if the answer needs search. It may raise
+    `IndexPending`, which reaches the caller; any other error means matching by keyword. `remembered`
+    holds earlier results' IDs; it never reaches the model. `memory` is the conversation from
+    `session_memory`; without it the turn stands alone.
 
     If DeepSeek fails partway, the WHOLE turn runs again on Ollama. Answering sends nothing to the
     API, and every budget (candidates, schema trees, history) must shrink to fit the smaller model.
     """
     user_text = redact_chat_text(user_text)
     turn = dict(last_endpoint=last_endpoint, last_api_exchange=last_api_exchange,
-                list_cursor=list_cursor, memory=memory, remembered=remembered, trace=trace)
+                list_cursor=list_cursor, memory=memory, remembered=remembered, trace=trace,
+                ensure_index=ensure_index)
     try:
         reply = _answer_turn(spec, user_text, progress=progress, **turn)
     except provider.BackendSwitched as switched:
@@ -312,6 +316,48 @@ def _understand(text: str, spec: A.ApiSpec, memory: dict, focus: A.Endpoint | No
     return result
 
 
+class SearchPhrases(BaseModel):
+    """Search phrases for finding an endpoint in an API reference."""
+    phrases: list[str] = Field(description="1 to 3 short phrases, best first")
+
+
+def _search_phrases(task: str, spec: A.ApiSpec, trace: Trace | None) -> list[str]:
+    """The task in the API's own words: "take $20 from this customer" shares nothing with Stripe's "Create a
+    PaymentIntent". The model may use what it knows of the API, because the phrases only search the loaded
+    spec: a made-up name finds nothing. An empty list means searching with the user's words alone."""
+    limit = provider.context_profile().get("search_phrases", 0)
+    if not limit:
+        return []
+    prompt = (
+        "A user described a task in everyday words. Write 1 to 3 short phrases, as this API's reference "
+        "would title the endpoint that performs it: an action and the resource's own API name, such as "
+        "'Create a folder'. If the API may use different resources for the task, give one phrase for each. "
+        "The phrases are only used to search the API's documentation. Do not answer the user.\n\n"
+        f"API: {spec.base_url or 'unknown'}\nTask: {task}")
+    try:
+        result = A.ask_structured(SearchPhrases, prompt)
+    except provider.BackendSwitched:
+        raise
+    except Exception as exc:
+        _trace(trace, "search_phrases", status="fallback", error=str(exc))
+        return []
+    phrases = list(dict.fromkeys(p.strip()[:200] for p in result.phrases if p.strip()))[:limit]
+    _trace(trace, "search_phrases", input=prompt, output=phrases, status="ok")
+    return phrases
+
+
+def _search(spec: A.ApiSpec, queries: list[str], k: int) -> list[A.Endpoint]:
+    """The best `k` endpoints over all queries, taking each query's best first, so one poor phrase can't
+    push out what the others found."""
+    ranked = [A.search_endpoints(query, k=k) or A._find_endpoints(spec, query, limit=k) for query in queries]
+    found = {}
+    for place in range(k):
+        for results in ranked:
+            if place < len(results):
+                found.setdefault(_endpoint_name(results[place]), results[place])
+    return list(found.values())[:k]
+
+
 def _clarify(question: str, focus: A.Endpoint | None, cursor: int, trace: Trace | None) -> ChatReply:
     _trace(trace, "route", route="clarify", output=question)
     return ChatReply(question, focus, cursor, "clarify")
@@ -328,6 +374,7 @@ def _answer_turn(
     remembered: list[dict] | None,
     progress: Progress | None,
     trace: Trace | None,
+    ensure_index: Callable[[A.ApiSpec], None] | None,
 ) -> ChatReply:
     """One pass over the routes.
 
@@ -446,7 +493,10 @@ def _answer_turn(
         _report(progress, 12, "Working out what the message refers to")
         intent = _understand(text, spec, memory, last_endpoint, trace)
         target = M.resolve_endpoint(spec, intent.endpoint) if intent else None
-        if intent and intent.intent == "call":
+        # A plain "which endpoint ...?" always searches. The local model sometimes takes it for a command, or
+        # for a question about the endpoint already open.
+        looking = bool(_ASKS_WHICH.search(text)) and not _POINTS_BACK.search(text)
+        if intent and intent.intent == "call" and not looking:
             if target is None:
                 return _clarify("Which endpoint do you want to call? Name it, for example "
                                 f"`call {sample_call(spec)}`.", last_endpoint, list_cursor, trace)
@@ -461,9 +511,8 @@ def _answer_turn(
             if not question or A.verify_endpoint_mentions(question, spec):
                 question = "I'm not sure what you mean. Which endpoint or task is this about?"
             return _clarify(question, last_endpoint, list_cursor, trace)
-        if intent and intent.intent == "ask_about_endpoint" and _ASKS_WHICH.search(text) \
-                and not _POINTS_BACK.search(text):
-            anaphoric = False      # the local model answered this from the endpoint already open
+        if intent and intent.intent in ("call", "ask_about_endpoint") and looking:
+            anaphoric = False
         elif intent and intent.intent == "ask_about_endpoint" and target is not None:
             last_endpoint, anaphoric = target, True
         elif intent and intent.intent == "search":
@@ -524,7 +573,7 @@ def _answer_turn(
     index_started = time.perf_counter()
     index_notice = ""
     try:
-        A.ensure_endpoint_index(spec)
+        (ensure_index or A.ensure_endpoint_index)(spec)
         _report(progress, 58, "Semantic endpoint index ready")
         _trace(
             trace,
@@ -533,9 +582,10 @@ def _answer_turn(
             endpoints=len(spec.endpoints),
             duration_ms=round((time.perf_counter() - index_started) * 1000, 2),
         )
+    except IndexPending:
+        raise
     except Exception as exc:
-        if isinstance(exc, provider.LocalModelTimeout):
-            index_notice = f"> **Search was limited.** {exc}\n\n"
+        index_notice = f"> **Search was limited.** {index_problem(exc)}\n\n"
         _report(progress, 58, f"Semantic index unavailable; using keyword matching ({exc})")
         _trace(
             trace,
@@ -545,17 +595,19 @@ def _answer_turn(
             duration_ms=round((time.perf_counter() - index_started) * 1000, 2),
         )
 
+    _report(progress, 60, "Putting the question into the API's own words")
+    phrases = _search_phrases(search_text, spec, trace)
     retrieval_started = time.perf_counter()
     # Candidate count follows the backend. Four keeps the weak LOCAL model focused while retaining
     # both halves of compound requests (event type + invitees) — larger sets made it ignore decisive
     # operation notes. That finding is about the 7B, not about retrieval, so DeepSeek takes more.
     k = provider.context_profile()["search_k"]
-    matches = (A.search_endpoints(search_text, k=k)
-               or A._find_endpoints(spec, search_text, limit=k))
+    matches = _search(spec, [search_text, *phrases], k)
     _trace(
         trace,
         "retrieval",
         input=search_text,
+        phrases=phrases,
         candidates=[{
             "method": endpoint.method,
             "path": endpoint.path,
@@ -612,10 +664,9 @@ def _answer_turn(
     prompt = (
         f"The user is looking for an endpoint in the {spec.base_url or 'onboarded'} API. "
         "The blocks below are nearest candidates, not guaranteed matches. Explain which candidates "
-        "fit using ONLY their documented facts. If none fit, say that plainly. Never mention or "
-        "recommend a plausible endpoint outside this candidate list. If the capability would require "
-        "an endpoint the spec does not document, say so. "
-        f"{A.SHORTENED_RULE}"
+        "fit using ONLY their documented facts. Never mention or "
+        "recommend a plausible endpoint outside this candidate list. "
+        f"{A.coverage_rule(len(matches), len(spec.endpoints))}{A.SHORTENED_RULE}"
         "Multiple candidates may cover separate parts of the request, so discuss each relevant "
         "candidate independently. This candidate list does NOT certify cross-endpoint handoffs. "
         "Do not turn it into an ordered workflow or say one candidate feeds another. If the user "
@@ -642,6 +693,18 @@ def _answer_turn(
     _trace(trace, "focus", endpoint=_endpoint_name(selected_focus))
     _report(progress, 100, "Grounded answer ready")
     return ChatReply(index_notice + answer, selected_focus, list_cursor, "discovery")
+
+
+class SearchSkipped(Exception):
+    """The user chose not to wait for the index."""
+
+
+def index_problem(exc: Exception | None) -> str:
+    """Why search fell back to keywords, for the user."""
+    if isinstance(exc, (provider.LocalModelTimeout, SearchSkipped)):
+        return str(exc)
+    return ("The local search model isn't available, so I matched by keyword instead. Check that Ollama is "
+            f"running and has `{provider.EMBED_MODEL}`.")
 
 
 def sample_call(spec: A.ApiSpec) -> str:

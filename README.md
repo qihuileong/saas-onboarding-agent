@@ -101,7 +101,7 @@ Prefer the terminal? Run `uv run python agent.py`.
 
 ## Tests
 
-Eleven offline test suites cover parsing, answer checking, conversation memory, credentials and the full browser flow, using real Calendly and Box specs. A separate live suite checks real answers on both models. Commands and design notes are in [CLAUDE.md](CLAUDE.md).
+Twelve offline test suites cover parsing, answer checking, conversation memory, credentials and the full browser flow, using real Calendly and Box specs. A separate live suite checks real answers on both models. Commands and design notes are in [CLAUDE.md](CLAUDE.md).
 
 ## Tech stack
 

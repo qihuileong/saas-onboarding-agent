@@ -28,15 +28,16 @@ if not hasattr(provider, "BackendSwitched"):
 import agent as A
 import session_memory as M
 import ui_service as UI
+from endpoint_index import IndexJob, IndexPending
 from redaction import protect, redact_body_text, redact_chat_text
 
 # Streamlit reruns this file but can retain already-imported local modules. Reload an older service
 # contract before rendering so a hot edit cannot leave the page calling a stale function signature.
-if getattr(A, "API_VERSION", 0) < 10:
+if getattr(A, "API_VERSION", 0) < 12:
     importlib.reload(A)
 if not hasattr(M, "remember_result"):
     importlib.reload(M)
-if getattr(UI, "API_VERSION", 0) < 20:
+if getattr(UI, "API_VERSION", 0) < 23:
     importlib.reload(UI)
 
 
@@ -76,6 +77,10 @@ def _init_state() -> None:
         "last_call_result": None,
         "last_api_exchange": None,
         "active_chat_call_id": "",
+        "index_job": None,          # the search index being built in the background
+        "waiting_question": None,   # a Chat question that needs that index
+        "index_drawn_by_page": False,
+        "chosen_scheme": "",        # the login method selected under Credentials
         "conversation": M.new_conversation(),
         "remembered_calls": [],     # IDs from successful responses; never sent to the model
         "credential_approvals": {}, # "host::scheme" -> the host whose credential may be used there
@@ -401,9 +406,19 @@ def _render_address(spec: A.ApiSpec) -> None:
         st.warning("The spec doesn't give a complete address. Enter yours to make requests.")
 
 
+def _render_credentials(spec: A.ApiSpec) -> None:
+    """One line once a credential is saved. The label counts what is saved, not what is selected, so
+    switching host or method inside doesn't fold it away."""
+    names = {name for e in spec.endpoints for name in A.endpoint_auth_schemes(e.method, e.path)}
+    saved = sum(bool(st.session_state.get(key)) for key in st.session_state
+                if str(key).startswith("credential::") and str(key).rsplit("::", 1)[-1] in names)
+    label = f"**Credentials** · ✅ {saved} saved" if saved else "**Credentials** · none saved"
+    with st.expander(label, expanded=not saved):
+        _render_credential_manager(spec)
+
+
 def _render_credential_manager(spec: A.ApiSpec) -> None:
     """Always-available, session-only credential controls shared by Chat and API Call."""
-    st.subheader("Credentials")
     if all(A.endpoint_auth_schemes(e.method, e.path) in ([], [A.CHOSEN_SCHEME]) for e in spec.endpoints):
         _render_login_choice(spec)
     scheme_names = list(dict.fromkeys(
@@ -453,6 +468,7 @@ def _render_credential_manager(spec: A.ApiSpec) -> None:
         key=f"credential_manager_scheme::{urlparse(spec.base_url).netloc}",
     )
     option = labels[selected_label]
+    st.session_state.chosen_scheme = option["name"]
     credential_key = _credential_state_key(target_url, option["name"])
     # Only the shown field is a widget, and Streamlit drops a widget's value once it isn't drawn.
     # Re-assigning keeps the credentials saved for the other hosts and methods.
@@ -467,7 +483,7 @@ def _render_credential_manager(spec: A.ApiSpec) -> None:
     )
     credential_host = urlparse(target_url).netloc or target_url
     if st.session_state.get(credential_key):
-        st.success(f"Credential available for `{credential_host}`.")
+        st.caption(f"✅ Saved for `{credential_host}`.")
         st.button(
             "Clear credential",
             key=f"clear::{credential_key}",
@@ -599,6 +615,8 @@ def _onboard(source: str) -> None:
             },
             provenance=A.SPEC_PROVENANCE,
         )
+        st.session_state.waiting_question = None
+        _start_index(spec)
     except Exception as exc:
         _restore_agent(snapshot)
         status.update(label="Onboarding failed", state="error")
@@ -608,22 +626,119 @@ def _onboard(source: str) -> None:
         st.sidebar.error(f"Onboarding failed: {exc}")
 
 
-def _render_summary(spec: A.ApiSpec) -> None:
-    st.subheader("Loaded API")
-    st.write(f"**{len(spec.endpoints)} endpoints** · login: {spec.auth_method or 'not documented'}")
+def _render_source() -> bool:
+    """The link box and its button. True when the user asks to load it."""
+    source = st.text_input(
+        "Docs URL or local spec path",
+        value=st.session_state.source,
+        placeholder="https://example.com/openapi.yaml",
+        key="onboarding_source",
+        help="A documentation link, or the path of a JSON or YAML spec on this computer.",
+    )
+    return st.button("Onboard API", type="primary", width="stretch", disabled=not source.strip())
+
+
+def _render_loaded_api(spec: A.ApiSpec) -> bool:
+    """One line once an API is loaded. Opens by itself only when the address still needs the user."""
+    host = urlparse(spec.base_url or "").netloc or "API"
     if A.SPEC_PROVENANCE == "scraped":
         st.warning("This result was extracted from prose, not parsed from a machine-readable spec.")
-    with st.expander("API address and details", expanded=A.incomplete_address(spec.base_url)):
+    with st.expander(f"**{host}** · {len(spec.endpoints)} endpoints",
+                     expanded=A.incomplete_address(spec.base_url)):
+        clicked = _render_source()
         _render_address(spec)
         if A.SPEC_PROVENANCE != "scraped":
             st.caption("Parsed from a machine-readable OpenAPI document.")
         st.code(A.spec_coverage(spec), language="text")
+    return clicked
+
+
+def _start_index(spec: A.ApiSpec) -> IndexJob:
+    """Build the search index behind the page. The texts are read here because the thread must not use
+    agent.py's globals, which another browser tab can replace at any time."""
+    if st.session_state.index_job is not None:
+        st.session_state.index_job.cancel()
+    job = IndexJob(spec, [A._endpoint_text(e) for e in spec.endpoints], A.embedder.embed_documents)
+    st.session_state.index_job = job
+    _log("INFO", "search", "Preparing search in the background", endpoints=job.total)
+    return job.start()
+
+
+def _index_running() -> bool:
+    job = st.session_state.index_job
+    return job is not None and job.state == "running"
+
+
+def _log_index_result() -> None:
+    job = st.session_state.index_job
+    if job is None or job.reported or job.state == "running":
+        return
+    job.reported = True
+    if job.state == "ready":
+        _log("INFO", "search", "Search is ready", endpoints=job.total, seconds=round(job.seconds, 1))
+    elif job.state == "failed":
+        _log("WARNING", "search", f"Search unavailable: {job.error}", seconds=round(job.seconds, 1))
+
+
+def _ensure_index(spec: A.ApiSpec, resumed: dict[str, Any] | None) -> None:
+    """Use the background index, or say why not. A question waits at most once: a resumed one never
+    starts another attempt or waits again, so a broken search model can't cause a loop."""
+    if A.endpoint_index_ready(spec):
+        return
+    job = st.session_state.index_job
+    usable = job is not None and job.spec is spec and job.state != "cancelled"
+    if not resumed and (not usable or (job.state == "failed" and not job.timed_out)):
+        job, usable = _start_index(spec), True
+    if usable and job.state == "ready":
+        A.use_endpoint_index(spec, job.vectors)
+        return
+    if usable and job.state == "failed":
+        raise job.error
+    if resumed:
+        raise UI.SearchSkipped("You chose not to wait for search, so I matched by keyword instead.")
+    raise IndexPending
+
+
+def _answer_without_waiting() -> None:
+    if st.session_state.waiting_question:
+        st.session_state.waiting_question["keyword"] = True
+
+
+@st.fragment(run_every=1.0)
+def _render_index_progress() -> None:
+    """Redraws itself every second while the index is being built, without rerunning the page."""
+    job = st.session_state.index_job
+    if job is not None and job.state == "running":
+        text = (f"Preparing search: {job.done} of {job.total} endpoints" if job.done
+                else "Preparing search: starting the local search model, which can take a minute")
+        st.progress(job.done / max(job.total, 1), text=f"{text} ({job.elapsed:.0f}s)")
+    elif not st.session_state.index_drawn_by_page:
+        # Ends the timer. Never done while the page itself is being drawn: that would cancel the click
+        # that caused it.
+        st.rerun()
+
+
+def _render_index_status(place) -> None:
+    job = st.session_state.index_job
+    with place:
+        if _index_running():
+            if st.session_state.waiting_question:
+                st.info("I'll answer as soon as search is ready. You can use the other tabs and the sidebar "
+                        "while you wait.")
+                st.button("Answer now with keyword matching", on_click=_answer_without_waiting)
+            st.session_state.index_drawn_by_page = True
+            try:
+                _render_index_progress()
+            finally:
+                st.session_state.index_drawn_by_page = False
+        elif job is not None and job.state == "failed":
+            st.warning(UI.index_problem(job.error))
 
 
 def _render_chat(spec: A.ApiSpec) -> None:
     st.caption(
-        f"Ask a question, or make a request with a command such as `call {UI.sample_call(spec)}`. "
-        "Never paste a password or token here. Save it under **Credentials** in the sidebar."
+        f"Try `call {UI.sample_call(spec)}`. Never paste a password or token here; save it under "
+        "**Credentials**."
     )
     # Keep the transcript in a container created BEFORE the input. When a new turn is submitted,
     # Streamlit can append its user/assistant bubbles to this earlier container, so the chat input
@@ -659,14 +774,25 @@ def _render_chat(spec: A.ApiSpec) -> None:
                                 values=message.get("call_values"),
                             )
 
-    user_text = st.chat_input("Which endpoint lets me…?")
-    if not user_text:
-        return
+    index_status = st.container()
+    waiting = st.session_state.waiting_question
+    hold = bool(waiting) and not waiting.get("keyword") and _index_running()
+    typed = st.chat_input("Which endpoint lets me…?", disabled=hold)
+    if typed:
+        _answer(spec, transcript, typed)
+    elif waiting and not hold:
+        st.session_state.waiting_question = None        # cleared first, so it can't be answered twice
+        _answer(spec, transcript, waiting["text"], resumed=waiting)
+    _render_index_status(index_status)
 
-    typed = user_text
-    user_text = redact_chat_text(user_text, _session_secrets())
-    st.session_state.messages.append({"role": "user", "content": user_text})
-    _log("INFO", "chat", "Question received", characters=len(user_text))
+
+def _answer(spec: A.ApiSpec, transcript, typed: str, resumed: dict[str, Any] | None = None) -> None:
+    """Answer one Chat message. `resumed` is a question that waited for search, already in the transcript."""
+    user_text = redact_chat_text(typed, _session_secrets())
+    removed = user_text != typed or bool(resumed and resumed["removed"])
+    if not resumed:
+        st.session_state.messages.append({"role": "user", "content": user_text})
+        _log("INFO", "chat", "Question received", characters=len(user_text))
     trace = _start_trace(
         "chat_turn",
         {"message": user_text},
@@ -676,13 +802,14 @@ def _render_chat(spec: A.ApiSpec) -> None:
     )
 
     with transcript:
-        with st.chat_message("user"):
-            st.markdown(user_text)
-            if user_text != typed:
-                st.warning(
-                    "Something in that message looked like a credential, so it was removed before it "
-                    "was saved or sent to the AI model. Use the **Credentials** field instead."
-                )
+        if not resumed:
+            with st.chat_message("user"):
+                st.markdown(user_text)
+        if removed:
+            st.warning(
+                "Something in that message looked like a credential, so it was removed before it "
+                "was saved or sent to the AI model. Use the **Credentials** field instead."
+            )
         with st.chat_message("assistant"):
             bar = st.progress(0, text="Reading the request")
             status = st.status("Working from the onboarded spec", expanded=True)
@@ -700,6 +827,7 @@ def _render_chat(spec: A.ApiSpec) -> None:
                         remembered=st.session_state.remembered_calls,
                         progress=progress,
                         trace=lambda name, payload: _add_span(trace, name, payload),
+                        ensure_index=lambda current: _ensure_index(current, resumed),
                     )
                 writer.flush()
                 M.remember_turn(
@@ -735,6 +863,11 @@ def _render_chat(spec: A.ApiSpec) -> None:
                 )
                 if reply.route == "call" and reply.focus is not None:
                     st.rerun()
+            except IndexPending:
+                st.session_state.waiting_question = {"text": user_text, "removed": removed}
+                _log("INFO", "chat", "Waiting for search to be ready")
+                _finish_trace(trace, status="waiting", output={"message": "Waiting for search to be ready"})
+                st.rerun()
             except Exception as exc:
                 message = str(exc)
                 status.update(label="Answer failed", state="error")
@@ -895,18 +1028,17 @@ def _render_ask_about_result(
     spec: A.ApiSpec, pending: UI.PreparedCall, raw_result: str, namespace: str
 ) -> None:
     """Send ONE successful result to the model, only when the user clicks."""
-    st.caption(
-        f"The AI model is told only what kind of items came back and how many, plus any name you "
-        f"already typed in Chat. It hasn't seen this response. **Ask AI about this result** sends it "
-        f"and the request you made to {_model_label()}. It may contain account data. Credentials are removed first, and a long "
-        "result is shortened."
-    )
     label = _endpoint_label(pending.endpoint)
     question = st.text_input(
         "Your question about this result", placeholder="Which of these was changed last?",
         key=_call_key(namespace, f"result_question::{label}"),
     )
-    if not st.button("Ask AI about this result", key=_call_key(namespace, f"ask_result::{label}")):
+    clicked = st.button(
+        "Ask AI about this result", key=_call_key(namespace, f"ask_result::{label}"),
+        help="Until you click, the AI model knows only what kind of items came back and how many, plus any "
+             "name you already typed in Chat. Credentials are removed first, and a long result is shortened.")
+    st.caption(f"Sends this response and your request to {_model_label()}. It may contain account data.")
+    if not clicked:
         return
     trace = _start_trace("ask_about_result", {"endpoint": label, "question": question},
                          source=st.session_state.source)
@@ -949,6 +1081,25 @@ def _record_call(spec_endpoint: A.Endpoint, pending: UI.PreparedCall, result: st
 def _forget_items(items: list[dict[str, str]]) -> None:
     for item in items:
         M.forget(st.session_state.remembered_calls, item["id"], item["type"])
+
+
+def _login_for(spec: A.ApiSpec, url: str, supported: list[dict[str, Any]]) -> dict[str, Any]:
+    """Which documented login this request uses: the one selected under Credentials, unless only another
+    one is saved."""
+    saved = [o for o in supported if _credential_for(spec, url, o["name"])[0]]
+    for options in (saved, supported):
+        for option in options:
+            if option["name"] == st.session_state.chosen_scheme:
+                return option
+        if options is saved and saved:
+            return saved[0]
+    return next((o for o in supported if o["label"].startswith(("Personal access", "API key"))), supported[0])
+
+
+def _code_height(text: str) -> int | str:
+    """Short text gets a box its own size; long text scrolls."""
+    lines = sum(1 + len(line) // 90 for line in text.splitlines())
+    return 500 if lines > 20 else "content"
 
 
 def _render_call_builder(
@@ -996,6 +1147,23 @@ def _render_call_builder(
         st.caption(
             "Standalone API Call: results stay on this page, and nothing is sent until you confirm."
         )
+    sent, result = st.session_state.get(pending_key), st.session_state.get(result_key)
+    status = UI.parse_http_result(result)["status_code"] if result else None
+    done = (sent is not None and _endpoint_label(sent.endpoint) == selected
+            and status is not None and 200 <= status < 300)
+    # A failed request stays open, because the user has something to correct.
+    with st.expander("Request · edit or send again") if done else st.container():
+        pending = _render_request(spec, endpoint, selected, namespace, origin, values)
+    if pending is not None and st.session_state.get(result_key):
+        _render_result(spec, pending, namespace)
+
+
+def _render_request(spec: A.ApiSpec, endpoint: A.Endpoint, selected: str, namespace: str, origin: str,
+                    values: list[dict[str, Any]] | None) -> UI.PreparedCall | None:
+    """The form, the preview and the send button. Returns the prepared request for this endpoint."""
+    pending_key = _call_key(namespace, "pending_call")
+    pending_origin_key = _call_key(namespace, "pending_call_origin")
+    result_key = _call_key(namespace, "last_call_result")
     params = A.endpoint_params(endpoint.method, endpoint.path)
     info = A.ENDPOINT_SCHEMAS.get((endpoint.method, endpoint.path)) or {}
     if "param_any_of" not in info:
@@ -1028,37 +1196,13 @@ def _render_call_builder(
                                  _call_key(namespace, _endpoint_label(endpoint)))
     _render_remembered_pickers(endpoint, namespace)
 
-    with st.form(_call_key(namespace, "prepare_call_form")):
+    with st.form(_call_key(namespace, "prepare_call_form"), border=False):
         about = st.popover("ℹ️ About this request")
         if requires_auth:
             if schemes:
                 about.caption(A.auth_instructions(endpoint.method, endpoint.path))
                 if supported_auth:
-                    option_labels = {
-                        f"{option['label']} — `{option['name']}`": option
-                        for option in supported_auth
-                    }
-                    preferred_index = next(
-                        (
-                            index for index, option in enumerate(supported_auth)
-                            if option["label"].startswith(("Personal access", "API key"))
-                        ),
-                        0,
-                    )
-                    if len(option_labels) > 1:
-                        selected_label = st.selectbox(
-                            "Authentication method",
-                            list(option_labels),
-                            index=preferred_index,
-                            key=_call_key(
-                                namespace,
-                                f"auth_method::{endpoint.method}::{endpoint.path}",
-                            ),
-                        )
-                        selected_auth = option_labels[selected_label]
-                    else:
-                        selected_auth = supported_auth[0]
-
+                    selected_auth = _login_for(spec, endpoint_url, supported_auth)
                     token_key = _credential_state_key(endpoint_url, selected_auth["name"])
                     # Preserve a credential already entered before storage became host-scoped.
                     legacy_token_key = (
@@ -1335,14 +1479,14 @@ def _render_call_builder(
 
     pending: UI.PreparedCall | None = st.session_state.get(pending_key)
     if pending is None:
-        return
+        return None
     if not hasattr(pending, "extra_auth"):
         st.session_state[pending_key] = None
         st.info("The call builder was updated. Prepare the request once more.")
-        return
+        return None
     if _endpoint_label(pending.endpoint) != selected:
         st.info("The prepared request belongs to another endpoint. Prepare this endpoint to replace it.")
-        return
+        return None
 
     st.markdown("**Check, then send**")
     st.code(pending.preview(), language="http")
@@ -1528,148 +1672,150 @@ def _render_call_builder(
                 )
         if return_to_chat:
             st.toast("API result and next-step guidance were added to Chat.")
-            st.rerun()
+        st.rerun()
+    return pending
 
-    if st.session_state.get(result_key):
-        raw_result = st.session_state[result_key]
-        parsed_result = UI.parse_http_result(raw_result)
-        status_code = parsed_result["status_code"]
-        if status_code is not None:
-            status_label = f"HTTP {status_code}"
-            if parsed_result["status_text"]:
-                status_label += f" — {parsed_result['status_text']}"
-            if 200 <= status_code < 300:
-                st.success(status_label)
-            else:
-                st.error(status_label)
-        if parsed_result["truncated"]:
-            st.warning(
-                "This result was captured with the older 500-character response limit, so its JSON "
-                "is incomplete and cannot be prettified. Run the request once more to capture the "
-                "full response."
-            )
 
-        pretty_tab, raw_tab = st.tabs(["Pretty response", "Raw response"])
-        with pretty_tab:
-            if parsed_result["is_json"]:
-                pretty_body = json.dumps(
-                    parsed_result["json_body"],
-                    ensure_ascii=False,
-                    indent=2,
-                )
-                st.code(pretty_body, language="json", wrap_lines=True, height=500)
-            elif parsed_result["is_html"]:
-                st.info(f"{A.HTML_NOTICE} Its source is in the **Raw response** tab.")
-            else:
-                st.code(
-                    parsed_result["body_text"] or "(empty response body)",
-                    language="text",
-                    wrap_lines=True,
-                    height=500,
-                )
-        with raw_tab:
-            st.code(raw_result, language="text", wrap_lines=True, height=500)
-
-        succeeded = status_code is not None and 200 <= status_code < 300
-        if succeeded and not parsed_result["is_html"] and parsed_result["body_text"].strip():
-            _render_ask_about_result(spec, pending, raw_result, namespace)
-        if status_code == 404:
-            gone = M.items_used_in(st.session_state.remembered_calls, pending.url, pending.body)
-            if gone:
-                names = ", ".join(f"{i['type']} {i['name'] or i['id']}" for i in gone)
-                st.warning(f"The API didn't find something this request used. It may have been "
-                           f"deleted: {names}.")
-                st.button("Remove from the remembered list", on_click=_forget_items, args=(gone,),
-                          key=_call_key(namespace, f"forget::{_endpoint_label(endpoint)}"))
-
-        exchange = st.session_state.get("last_api_exchange") or {}
-        manual_failure = (
-            exchange.get("endpoint") == _endpoint_label(pending.endpoint)
-            and exchange.get("origin") == "manual"
-            and not exchange.get("available_to_chat", False)
-            and (status_code is None or status_code >= 400)
+def _render_result(spec: A.ApiSpec, pending: UI.PreparedCall, namespace: str) -> None:
+    raw_result = st.session_state[_call_key(namespace, "last_call_result")]
+    parsed_result = UI.parse_http_result(raw_result)
+    status_code = parsed_result["status_code"]
+    if status_code is not None:
+        status_label = f"HTTP {status_code}"
+        if parsed_result["status_text"]:
+            status_label += f" — {parsed_result['status_text']}"
+        if 200 <= status_code < 300:
+            st.success(status_label)
+        else:
+            st.error(status_label)
+    if parsed_result["truncated"]:
+        st.warning(
+            "This result was captured with the older 500-character response limit, so its JSON "
+            "is incomplete and cannot be prettified. Run the request once more to capture the "
+            "full response."
         )
-        if manual_failure:
-            st.caption(
-                "This request was prepared directly in API Call, so its result was not added "
-                "to Chat."
+
+    pretty_tab, raw_tab = st.tabs(["Pretty response", "Raw response"])
+    with pretty_tab:
+        if parsed_result["is_json"]:
+            pretty_body = json.dumps(
+                parsed_result["json_body"],
+                ensure_ascii=False,
+                indent=2,
             )
-            if st.button(
-                "Ask agent to diagnose this response",
-                key=(
-                    f"diagnose::{pending.endpoint.method}::{pending.endpoint.path}::"
-                    f"{exchange.get('timestamp', '')}"
-                ),
-                width="stretch",
-            ):
-                diagnose_trace = _start_trace(
-                    "diagnose_api_call",
-                    {
-                        "endpoint": _endpoint_label(pending.endpoint),
-                        "masked_request_preview": pending.model_view(),
-                        "response": _session_safe_text(raw_result),
-                    },
-                    source=st.session_state.source,
-                    origin="manual",
+            st.code(pretty_body, language="json", wrap_lines=True, height=_code_height(pretty_body))
+        elif parsed_result["is_html"]:
+            st.info(f"{A.HTML_NOTICE} Its source is in the **Raw response** tab.")
+        else:
+            st.code(
+                parsed_result["body_text"] or "(empty response body)",
+                language="text",
+                wrap_lines=True,
+                height=_code_height(parsed_result["body_text"]),
+            )
+    with raw_tab:
+        st.code(raw_result, language="text", wrap_lines=True, height=_code_height(raw_result))
+
+    succeeded = status_code is not None and 200 <= status_code < 300
+    if succeeded and not parsed_result["is_html"] and parsed_result["body_text"].strip():
+        _render_ask_about_result(spec, pending, raw_result, namespace)
+    if status_code == 404:
+        gone = M.items_used_in(st.session_state.remembered_calls, pending.url, pending.body)
+        if gone:
+            names = ", ".join(f"{i['type']} {i['name'] or i['id']}" for i in gone)
+            st.warning(f"The API didn't find something this request used. It may have been "
+                       f"deleted: {names}.")
+            st.button("Remove from the remembered list", on_click=_forget_items, args=(gone,),
+                      key=_call_key(namespace, f"forget::{_endpoint_label(pending.endpoint)}"))
+
+    exchange = st.session_state.get("last_api_exchange") or {}
+    manual_failure = (
+        exchange.get("endpoint") == _endpoint_label(pending.endpoint)
+        and exchange.get("origin") == "manual"
+        and not exchange.get("available_to_chat", False)
+        and (status_code is None or status_code >= 400)
+    )
+    if manual_failure:
+        st.caption(
+            "This request was prepared directly in API Call, so its result was not added "
+            "to Chat."
+        )
+        if st.button(
+            "Ask agent to diagnose this response",
+            key=(
+                f"diagnose::{pending.endpoint.method}::{pending.endpoint.path}::"
+                f"{exchange.get('timestamp', '')}"
+            ),
+            width="stretch",
+        ):
+            diagnose_trace = _start_trace(
+                "diagnose_api_call",
+                {
+                    "endpoint": _endpoint_label(pending.endpoint),
+                    "masked_request_preview": pending.model_view(),
+                    "response": _session_safe_text(raw_result),
+                },
+                source=st.session_state.source,
+                origin="manual",
+            )
+            safe_result = _session_safe_text(raw_result)
+            summary = UI.api_result_chat_message(pending, safe_result)
+            try:
+                with st.spinner(
+                    "Agent is reviewing the failed call and drafting a correction"
+                ):
+                    guidance = UI.analyze_api_result(
+                        spec,
+                        pending,
+                        safe_result,
+                        trace=lambda name, payload: _add_span(
+                            diagnose_trace,
+                            name,
+                            payload,
+                        ),
+                    )
+                chat_update = (
+                    f"{summary}\n\n### Suggested correction\n\n{guidance}"
                 )
-                safe_result = _session_safe_text(raw_result)
-                summary = UI.api_result_chat_message(pending, safe_result)
-                try:
-                    with st.spinner(
-                        "Agent is reviewing the failed call and drafting a correction"
-                    ):
-                        guidance = UI.analyze_api_result(
-                            spec,
-                            pending,
-                            safe_result,
-                            trace=lambda name, payload: _add_span(
-                                diagnose_trace,
-                                name,
-                                payload,
-                            ),
-                        )
-                    chat_update = (
-                        f"{summary}\n\n### Suggested correction\n\n{guidance}"
-                    )
-                    _finish_trace(
-                        diagnose_trace,
-                        status="ok",
-                        output={"chat_guidance": chat_update},
-                    )
-                except Exception as review_exc:
-                    chat_update = (
-                        f"{summary}\n\nAutomatic correction guidance was unavailable: "
-                        f"{review_exc}"
-                    )
-                    _finish_trace(
-                        diagnose_trace,
-                        status="error",
-                        output={"chat_guidance": chat_update},
-                        error=str(review_exc),
-                    )
-                    _log(
-                        "WARNING",
-                        "api_call",
-                        f"Manual error review unavailable: {review_exc}",
-                        endpoint=_endpoint_label(pending.endpoint),
-                    )
-                _add_chat_message("assistant", chat_update, kind="api_result")
-                M.remember_endpoint(st.session_state.conversation, pending.endpoint)
-                for failure in st.session_state.conversation["failures"]:
-                    if failure["endpoint"] == _endpoint_label(pending.endpoint):
-                        failure["available"] = True      # the user chose to share this one
-                        break
-                st.session_state.last_endpoint = pending.endpoint
-                st.session_state.last_api_exchange["available_to_chat"] = True
-                st.session_state.last_api_exchange["origin"] = "manual_promoted"
+                _finish_trace(
+                    diagnose_trace,
+                    status="ok",
+                    output={"chat_guidance": chat_update},
+                )
+            except Exception as review_exc:
+                chat_update = (
+                    f"{summary}\n\nAutomatic correction guidance was unavailable: "
+                    f"{review_exc}"
+                )
+                _finish_trace(
+                    diagnose_trace,
+                    status="error",
+                    output={"chat_guidance": chat_update},
+                    error=str(review_exc),
+                )
                 _log(
-                    "INFO",
-                    "chat",
-                    "Manual API result added to Chat for diagnosis",
+                    "WARNING",
+                    "api_call",
+                    f"Manual error review unavailable: {review_exc}",
                     endpoint=_endpoint_label(pending.endpoint),
                 )
-                st.toast("The response and correction guidance were added to Chat.")
-                st.rerun()
+            _add_chat_message("assistant", chat_update, kind="api_result")
+            M.remember_endpoint(st.session_state.conversation, pending.endpoint)
+            for failure in st.session_state.conversation["failures"]:
+                if failure["endpoint"] == _endpoint_label(pending.endpoint):
+                    failure["available"] = True      # the user chose to share this one
+                    break
+            st.session_state.last_endpoint = pending.endpoint
+            st.session_state.last_api_exchange["available_to_chat"] = True
+            st.session_state.last_api_exchange["origin"] = "manual_promoted"
+            _log(
+                "INFO",
+                "chat",
+                "Manual API result added to Chat for diagnosis",
+                endpoint=_endpoint_label(pending.endpoint),
+            )
+            st.toast("The response and correction guidance were added to Chat.")
+            st.rerun()
 
 
 def _transcript_markdown() -> str:
@@ -1954,6 +2100,7 @@ if st.session_state.spec is not None:
             "Onboard the source once more before asking API questions."
         )
         _log("WARNING", "runtime", st.session_state.runtime_notice)
+_log_index_result()
 
 
 def _render_model_status(badge, notice) -> None:
@@ -1974,28 +2121,15 @@ def _render_model_status(badge, notice) -> None:
 
 
 with st.sidebar:
-    st.title("🔌 API Onboarding")
+    st.title("🔌 Setup")
     model_badge = st.empty()
-    source_input = st.text_input(
-        "Docs URL or local spec path",
-        value=st.session_state.source,
-        placeholder="https://example.com/openapi.yaml",
-        key="onboarding_source",
-    )
-    st.caption("Accepts a documentation URL or a local JSON/YAML spec path.")
-    onboard_clicked = st.button(
-        "Onboard API",
-        type="primary",
-        width="stretch",
-        disabled=not source_input.strip(),
-    )
-    if onboard_clicked:
-        _onboard(source_input)
-    if st.session_state.spec:
-        st.divider()
-        _render_summary(st.session_state.spec)
-        st.divider()
-        _render_credential_manager(st.session_state.spec)
+    loaded = st.session_state.spec
+    if _render_loaded_api(loaded) if loaded else _render_source():
+        _onboard(st.session_state.onboarding_source)
+        if st.session_state.spec is not loaded:
+            st.rerun()          # redraw the sidebar for the new API
+    if loaded:
+        _render_credentials(loaded)
         # Filled at the end of the run, so it includes the call that was just made.
         remembered_slot = st.container()
     st.divider()
@@ -2005,23 +2139,28 @@ model_at_start = provider.PROVIDER_STATUS["active"]
 
 if st.session_state.spec is None:
     st.title("SaaS API Onboarding Agent")
-    st.write("Read an API spec, find the right endpoint, inspect its schema, and prepare grounded calls.")
+    st.write("Understand a new API and make your first real call, without digging through the docs.")
     if st.session_state.runtime_notice:
         st.warning(st.session_state.runtime_notice)
-    st.info("Enter an API documentation URL or local OpenAPI file in the sidebar to begin.")
+    st.info("Paste a link to an API's docs in the sidebar to begin.")
     st.markdown(
         """
-        **What happens next**
+        **How it works**
 
-        1. The app searches for a machine-readable OpenAPI document.
-        2. It parses endpoints, parameters, schemas, scopes, and authentication.
-        3. You can chat with the spec, inspect endpoints, or prepare a real request.
+        1. Paste a docs link or an OpenAPI file path.
+        2. Ask what you want to do, in plain English.
+        3. Check the request, then send it.
         """
     )
-    with st.expander("Debug & traces"):
-        _render_logs()
+    # Before an API is loaded there are no tabs, so a failed load needs its details here.
+    if any(trace["status"] == "error" for trace in st.session_state.traces):
+        with st.expander("See what went wrong"):
+            _render_logs()
 else:
     spec = st.session_state.spec
+    st.header("SaaS API Onboarding Agent")
+    st.markdown(f"Loaded: **{urlparse(spec.base_url or '').netloc or 'your API'}**. Ask a question in plain "
+                "English, explore its endpoints, or send a real request.")
     workspace_tabs = ["Chat", "Endpoint Explorer", "API Call", "Debug & Traces"]
     chat_tab, explorer_tab, call_tab, logs_tab = st.tabs(
         workspace_tabs,
