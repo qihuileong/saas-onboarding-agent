@@ -47,7 +47,7 @@ An OpenAPI spec is already structured, so plain code reads it, with no chance of
 
 ### 2. No evidence, no answer.
 
-Forcing the model to reply in a strict format fixed messy output, but not false output. Given a page with no endpoints, it returned **12 convincing fakes** in perfect format. Now the page must contain real endpoints before the model sees it, and the app traces partial pages back to the full spec. That same link now gives the **61 real endpoints**.
+Forcing the model to reply in a strict format fixed messy output, but not false output. Given a page with no endpoints, it returned **12 convincing fakes** in perfect format. Now the page must contain real endpoints before the model sees it, and the app traces partial pages back to the full spec. That same link now gives the **real endpoints**.
 
 *Trade-off:* it sometimes refuses instead of guessing. I prefer that.
 
@@ -59,13 +59,17 @@ Even with the right information in front of it, the model still made up an endpo
 
 ### 4. Search first, even with a big context window.
 
-Sending all 594 Stripe operations would take about **394K tokens** per question. Sending only the 8 most relevant takes about **6K**, so cost doesn't grow with the size of the API.
+Sending all 737 Stripe operations would take about **550K tokens** per question. Sending only the 8 most relevant takes about **6K**, so cost doesn't grow with the size of the API.
+
+People and API docs also use different words: "take $20 from this customer" is "Create a PaymentIntent" in Stripe. So the model first rewords the question in the API's terms, and the app searches with both versions.
 
 *Trade-off:* if search misses the right endpoint, the model never sees it.
 
 ### 5. A person approves every real request.
 
 You see the exact request before it's sent. Saved credentials never reach the model, and are hidden in previews and logs.
+
+The app doesn't guess units either. If you say 90 and the docs ask for cents, it shows you what the docs say and lets you choose.
 
 *Trade-off:* one extra click, in exchange for no surprise changes to a live account.
 
@@ -89,7 +93,7 @@ uv run streamlit run streamlit_app.py
 
 To use DeepSeek, add `DEEPSEEK_API_KEY=...` to a `.env` file. Without a key, everything runs locally.
 
-Prefer the terminal? Run `uv run python agent.py`.
+Prefer the terminal? Run `uv run python agent.py`. It's simpler and doesn't have the newer guided steps.
 
 > **Privacy:** with DeepSeek on, your chat, the API docs and failed requests may be sent to DeepSeek. For a successful request it gets one line (such as "returned 12 files") and the names of the fields you filled in; the full response and your request go only if you click **Ask AI about this result**. Saved credentials and file contents are never sent. The app's sidebar has the full list. Set `LLM_PROVIDER=ollama` to keep prompts on your machine.
 
@@ -97,11 +101,11 @@ Prefer the terminal? Run `uv run python agent.py`.
 
 - Works best with an OpenAPI spec; reading plain web pages is less reliable
 - Sends JSON, form data and file uploads, but not XML
-- Sessions aren't saved after a restart
+- Your chat and saved credentials are cleared when you refresh the page or restart the app
 
 ## Tests
 
-Twelve offline test suites cover parsing, answer checking, conversation memory, credentials and the full browser flow, using real Calendly and Box specs. A separate live suite checks real answers on both models. Commands and design notes are in [CLAUDE.md](CLAUDE.md).
+Twelve offline test suites cover parsing, answer checking, conversation memory, credentials and the full browser flow, using real Calendly and Box specs. A separate live suite checks real answers on both models. Commands and project rules are in [CLAUDE.md](CLAUDE.md).
 
 ## Tech stack
 
