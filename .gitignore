@@ -29,3 +29,6 @@ daytona_*.py
 Thumbs.db
 .vscode/
 .idea/
+
+# Private Claude working notes (the short public version is CLAUDE.md)
+CLAUDE.local.md
